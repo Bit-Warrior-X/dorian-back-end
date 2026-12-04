@@ -337,6 +337,9 @@ Not Angelos “outbound API”, but related edge callbacks the back-end exposes:
 |------------------|---------|
 | `POST /report_xdp` · `/api/report_xdp` · `/api/v1/report_xdp` | L4 attack / XDP reports |
 | `POST /report_l7_attack` · `/api/report_l7_attack` · `/api/v1/report_l7_attack` | L7 attack incident start / update / stop |
+| `POST /report_sharing_event` · `/api/report_sharing_event` · `/api/v1/report_sharing_event` | Proxy Shield sharing alert / close |
+| `POST /report_mac_scan` · `/api/report_mac_scan` · `/api/v1/report_mac_scan` | Proxy Shield MAG/Stalker MAC flood |
+| `POST /report_shield_decision` · `/api/report_shield_decision` · `/api/v1/report_shield_decision` | Proxy Shield deny / dry-run decision log |
 | `POST /temporary_blacklist_added` · `/api/temporary_blacklist_added` · `/api/v1/temporary_blacklist_added` | Temporary blacklist notified from edge |
 | `POST /report_edge_configure` · `/api/report_edge_configure` · `/api/v1/report_edge_configure` | Periodic full edge configure snapshot (L4 lists/config, listening ports, temp blacklist, L7 Guard, site compress/upstreams/ports) |
 | `POST /report_cache_hit` · `/api/report_cache_hit` · `/api/v1/report_cache_hit` | Cache hit / miss counters from Athens |

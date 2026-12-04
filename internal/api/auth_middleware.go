@@ -70,6 +70,12 @@ func isPublicAuthPath(method, path string) bool {
 		return method == http.MethodPost
 	case "/report_l7_attack", "/api/report_l7_attack", "/api/v1/report_l7_attack":
 		return method == http.MethodPost
+	case "/report_sharing_event", "/api/report_sharing_event", "/api/v1/report_sharing_event":
+		return method == http.MethodPost
+	case "/report_mac_scan", "/api/report_mac_scan", "/api/v1/report_mac_scan":
+		return method == http.MethodPost
+	case "/report_shield_decision", "/api/report_shield_decision", "/api/v1/report_shield_decision":
+		return method == http.MethodPost
 	case "/report_edge_configure", "/api/report_edge_configure", "/api/v1/report_edge_configure":
 		return method == http.MethodPost
 	case "/report_cache_hit", "/api/report_cache_hit", "/api/v1/report_cache_hit":

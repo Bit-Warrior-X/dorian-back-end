@@ -76,9 +76,12 @@ type SecurityEventReport struct {
 	AttackType string
 	Data       string
 	ReqID      string
+	// EventID is the edge idempotency key; empty derives SecurityEventID.
+	EventID string
 }
 
 type SecurityEventStore interface {
+	EnsureSchema(ctx context.Context) error
 	ListRecent(ctx context.Context, limit int, scope TrafficScope) ([]SecurityEvent, error)
 	// ListPeriods returns the newest attack windows, grouping reports that share a req_id.
 	// When start and end are non-zero, only periods that overlap [start, end) are returned.
@@ -91,6 +94,9 @@ type SecurityEventStore interface {
 	// Create records an event reported by an edge; serverID 0 stores no edge.
 	// occurredAt is the time the event happened and is stored as created_at.
 	Create(ctx context.Context, serverID int64, title, description string, occurredAt time.Time, report SecurityEventReport) error
+	// Record is Create that reports false, without error, when an event with the
+	// same server and event_id is already stored.
+	Record(ctx context.Context, serverID int64, title, description string, occurredAt time.Time, report SecurityEventReport) (bool, error)
 	// ListBlockedSources returns one row per source IP blocked under req_id.
 	// limit caps the result (most recently blocked first). 0 uses 200.
 	ListBlockedSources(ctx context.Context, serverID int64, reqID string, limit int) ([]BlockedSource, error)
@@ -370,6 +376,11 @@ func (store *securityEventStore) ListRecent(ctx context.Context, limit int, scop
 }
 
 func (store *securityEventStore) Create(ctx context.Context, serverID int64, title, description string, occurredAt time.Time, report SecurityEventReport) error {
+	_, err := store.Record(ctx, serverID, title, description, occurredAt, report)
+	return err
+}
+
+func (store *securityEventStore) Record(ctx context.Context, serverID int64, title, description string, occurredAt time.Time, report SecurityEventReport) (bool, error) {
 	var server any
 	if serverID > 0 {
 		server = serverID
@@ -377,9 +388,13 @@ func (store *securityEventStore) Create(ctx context.Context, serverID int64, tit
 	if occurredAt.IsZero() {
 		occurredAt = time.Now()
 	}
+	eventID := strings.TrimSpace(report.EventID)
+	if eventID == "" {
+		eventID = SecurityEventID(report, occurredAt)
+	}
 	_, err := store.db.ExecContext(ctx, `
-		INSERT INTO security_events (server_id, title, description, command, source_ip, ttl, attack_type, event_data, req_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO security_events (server_id, title, description, command, source_ip, ttl, attack_type, event_data, req_id, event_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		server,
 		title,
 		description,
@@ -389,10 +404,17 @@ func (store *securityEventStore) Create(ctx context.Context, serverID int64, tit
 		report.AttackType,
 		report.Data,
 		report.ReqID,
+		normalizeSecurityEventID(eventID),
 		occurredAt,
 		occurredAt,
 	)
-	return err
+	if err != nil {
+		if isDuplicateKey(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 type securityPeriodStats struct {
@@ -589,10 +611,117 @@ func (store *securityEventStore) ListPeriodsPage(ctx context.Context, offset, li
 			return nil, err
 		}
 	}
+	if err := store.enrichL7PeriodIPCounts(ctx, periods); err != nil {
+		return nil, err
+	}
+	if err := store.applyL7PeriodClocks(ctx, periods); err != nil {
+		return nil, err
+	}
 	if len(periods) > limit {
 		periods = periods[:limit]
 	}
 	return periods, nil
+}
+
+// enrichL7PeriodIPCounts fills ipCount for L7 windows when security_events has no
+// source_ip rows (report_l7_attack). Prefer l7_attacks.unique_ips / top_ips, then
+// fall back to distinct IPs in ip_request_stats for the attack window.
+func (store *securityEventStore) enrichL7PeriodIPCounts(ctx context.Context, periods []SecurityEventPeriod) error {
+	need := make([]string, 0)
+	indexByReq := map[string][]int{}
+	for i := range periods {
+		period := &periods[i]
+		if !strings.EqualFold(period.Layer, "L7") || period.IPCount > 0 {
+			continue
+		}
+		reqID := strings.TrimSpace(period.ReqID)
+		if reqID == "" || strings.HasPrefix(reqID, "event:") {
+			continue
+		}
+		need = append(need, reqID)
+		indexByReq[reqID] = append(indexByReq[reqID], i)
+	}
+	if len(need) == 0 {
+		return nil
+	}
+
+	placeholders := sqlPlaceholders(len(need))
+	args := make([]any, len(need))
+	for i, id := range need {
+		args[i] = id
+	}
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT req_id, unique_ips,
+			COALESCE(JSON_LENGTH(JSON_EXTRACT(incident_json, '$.top_ips')), 0)
+		FROM l7_attacks
+		WHERE req_id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	stillNeed := map[string]int{} // req_id -> period index (first)
+	for _, reqID := range need {
+		if idxs := indexByReq[reqID]; len(idxs) > 0 {
+			stillNeed[reqID] = idxs[0]
+		}
+	}
+	for rows.Next() {
+		var reqID string
+		var uniqueIPs, topLen int
+		if err := rows.Scan(&reqID, &uniqueIPs, &topLen); err != nil {
+			return err
+		}
+		count := uniqueIPs
+		if topLen > count {
+			count = topLen
+		}
+		if count <= 0 {
+			continue
+		}
+		for _, idx := range indexByReq[reqID] {
+			periods[idx].IPCount = count
+			periods[idx].Description = l7PeriodDescription(count, periods[idx].Status)
+		}
+		delete(stillNeed, reqID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for reqID, idx := range stillNeed {
+		period := &periods[idx]
+		if period.ServerID == nil || *period.ServerID <= 0 {
+			continue
+		}
+		start, okStart := parsePeriodTime(period.StartedAt)
+		end, okEnd := parsePeriodTime(period.EndedAt)
+		if !okStart {
+			continue
+		}
+		if !okEnd || !end.After(start) {
+			end = start.Add(2 * time.Minute)
+		}
+		// Match console enrichment pad around the attack window.
+		queryStart := start.Add(-1 * time.Minute)
+		queryEnd := end.Add(1 * time.Minute)
+		var count int
+		if err := store.db.QueryRowContext(ctx, `
+			SELECT COUNT(DISTINCT ip)
+			FROM ip_request_stats
+			WHERE server_id = ? AND bucket_ts >= ? AND bucket_ts <= ?`,
+			*period.ServerID, queryStart, queryEnd,
+		).Scan(&count); err != nil {
+			return err
+		}
+		if count <= 0 {
+			continue
+		}
+		period.IPCount = count
+		period.Description = l7PeriodDescription(count, period.Status)
+		_ = reqID
+	}
+	return nil
 }
 
 func (store *securityEventStore) scanInto(ctx context.Context, out map[string]SecurityEvent, query string, args []any, key func(SecurityEvent) string) error {
@@ -890,7 +1019,14 @@ func (store *securityEventStore) GetPeriod(ctx context.Context, reqID string) (S
 			return SecurityEventPeriod{}, err
 		}
 	}
-	return period, nil
+	tmp := []SecurityEventPeriod{period}
+	if err := store.enrichL7PeriodIPCounts(ctx, tmp); err != nil {
+		return SecurityEventPeriod{}, err
+	}
+	if err := store.applyL7PeriodClocks(ctx, tmp); err != nil {
+		return SecurityEventPeriod{}, err
+	}
+	return tmp[0], nil
 }
 
 func (store *securityEventStore) periodStats(ctx context.Context, reqIDs []string) (map[string]securityPeriodStats, error) {
@@ -1443,6 +1579,13 @@ func groupedSecurityPeriod(reqID string, scanned []SecurityEvent, stats security
 	if serverName == "" {
 		serverName = latest.ServerName
 	}
+	// The req_id carries the edge's exact start second; report rows land when the
+	// panel receives them, which can be seconds (or retries) later.
+	if decoded, ok := ReqIDStartTime(reqID); ok && stats.started.Valid {
+		if gap := stats.started.Time.Sub(decoded); gap >= -time.Minute && gap <= time.Hour {
+			stats.started = sql.NullTime{Time: decoded, Valid: true}
+		}
+	}
 	started := formatTimestamp(stats.started)
 	ended := formatTimestamp(stats.ended)
 	if started == "" {
@@ -1571,10 +1714,10 @@ func periodDescription(ipCount int, status string) string {
 		summary = "1 source IP blocked"
 	case ipCount > 1:
 		summary = fmt.Sprintf("%d source IPs blocked", ipCount)
-	case status == "ended":
-		summary = "Attack ended"
 	default:
-		summary = "Attack in progress"
+		// L4 floods mitigated with DST_CAP never emit report_block_ip, so the
+		// Sources column stays empty — spell that out instead of "Attack ended".
+		summary = "No source IPs blocked — mitigated with a destination rate cap"
 	}
 	switch status {
 	case "ongoing":
@@ -1623,15 +1766,28 @@ func multiAttackPeriodTitle(vectors []PeriodVector) string {
 		seen[label] = struct{}{}
 		labels = append(labels, label)
 	}
+	return AttackTitleFromLabels(labels)
+}
+
+// AttackTitleFromLabels joins vector labels into a headline. L7 vectors read
+// "Flood attack"; L4 packet vectors read "TCP ACK flood".
+func AttackTitleFromLabels(labels []string) string {
+	suffix := " flood"
+	for _, label := range labels {
+		switch strings.ToLower(label) {
+		case "flood", "rapid reset", "malformed", "blocked":
+			suffix = " attack"
+		}
+	}
 	switch len(labels) {
 	case 0:
 		return ""
 	case 1:
-		return labels[0] + " flood"
+		return labels[0] + suffix
 	case 2:
-		return labels[0] + " + " + labels[1] + " flood"
+		return labels[0] + " + " + labels[1] + suffix
 	default:
-		return strings.Join(labels[:len(labels)-1], ", ") + " + " + labels[len(labels)-1] + " flood"
+		return strings.Join(labels[:len(labels)-1], ", ") + " + " + labels[len(labels)-1] + suffix
 	}
 }
 

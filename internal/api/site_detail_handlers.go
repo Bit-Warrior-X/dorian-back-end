@@ -1772,6 +1772,9 @@ func siteDetailHandler(
 							}
 							remaining = append(remaining, upstream)
 						}
+						if !guardSoleRouteOrigins(w, r, upstreamServers, siteID, payload.IDs) {
+							return
+						}
 						if err := postL7UpstreamServers(r.Context(), servers, sites, siteID, upstreamServersToL7Payload(0, remaining)); err != nil {
 							writeError(w, http.StatusBadGateway, err.Error())
 							return
@@ -1905,6 +1908,9 @@ func siteDetailHandler(
 					}
 					if !found {
 						writeError(w, http.StatusNotFound, "upstream server not found")
+						return
+					}
+					if !guardSoleRouteOrigins(w, r, upstreamServers, siteID, []int64{upstreamID}) {
 						return
 					}
 					if err := postL7UpstreamServers(r.Context(), servers, sites, siteID, upstreamServersToL7Payload(0, remaining)); err != nil {
@@ -2228,4 +2234,18 @@ func syncSiteListeningPortsFromRoutes(
 		}
 	}
 	return nil
+}
+
+// guardSoleRouteOrigins refuses deletes that would leave a saved listen port with no origin.
+func guardSoleRouteOrigins(w http.ResponseWriter, r *http.Request, upstreamServers store.UpstreamServerStore, siteID int64, ids []int64) bool {
+	ports, err := upstreamServers.SoleRoutePorts(r.Context(), siteID, ids)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check origin routing")
+		return false
+	}
+	if len(ports) > 0 {
+		writeError(w, http.StatusConflict, "These origins are the only ones serving "+strings.Join(ports, ", ")+". Assign another origin to those ports and save routing first.")
+		return false
+	}
+	return true
 }

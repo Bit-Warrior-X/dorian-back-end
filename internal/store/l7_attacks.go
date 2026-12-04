@@ -98,6 +98,21 @@ func (store *l7AttackStore) EnsureSchema(ctx context.Context) error {
 				FOREIGN KEY (server_id) REFERENCES servers (id)
 				ON DELETE CASCADE ON UPDATE CASCADE
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
+	if err != nil {
+		return err
+	}
+	// MariaDB gives the first TIMESTAMP column ON UPDATE CURRENT_TIMESTAMP, which
+	// would rewrite the attack start on any row update that skips started_at.
+	var extra string
+	err = store.db.QueryRowContext(ctx, `
+		SELECT EXTRA FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'l7_attacks' AND COLUMN_NAME = 'started_at'`).Scan(&extra)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(strings.ToLower(extra), "on update") {
+		_, err = store.db.ExecContext(ctx, `ALTER TABLE l7_attacks MODIFY started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP`)
+	}
 	return err
 }
 
@@ -246,6 +261,68 @@ func (store *l7AttackStore) scanOne(ctx context.Context, query string, args ...a
 		rec.Incident.ID = rec.ReqID
 	}
 	return rec, nil
+}
+
+// l7TimelineBucketSeconds matches Angelos 10s incident timeline buckets.
+const l7TimelineBucketSeconds int64 = 10
+
+// NormalizeL7IncidentClocks repairs collapsed edge clocks. Some short/ended
+// snapshots set started_at == ended_at and duration=1 while updated_at and the
+// timeline still cover the full open window.
+func NormalizeL7IncidentClocks(incident *L7AttackIncident) {
+	if incident == nil {
+		return
+	}
+	tlFirst, tlLast := L7TimelineBounds(incident.Timeline)
+	if incident.StartedAt <= 0 && tlFirst > 0 {
+		incident.StartedAt = tlFirst
+	}
+	if incident.StartedAt <= 0 {
+		return
+	}
+
+	end := int64(0)
+	if incident.EndedAt != nil {
+		end = *incident.EndedAt
+	}
+	if end <= incident.StartedAt {
+		bestEnd := int64(0)
+		for _, candidate := range []int64{incident.UpdatedAt, tlLast + l7TimelineBucketSeconds} {
+			if candidate > incident.StartedAt && candidate > bestEnd {
+				bestEnd = candidate
+			}
+		}
+		if bestEnd > incident.StartedAt {
+			incident.EndedAt = &bestEnd
+		}
+	}
+
+	if incident.EndedAt == nil || *incident.EndedAt <= incident.StartedAt {
+		return
+	}
+	span := int(*incident.EndedAt - incident.StartedAt)
+	// Prefer the real open window when edge duration is missing or collapsed.
+	if incident.Duration <= 0 || incident.Duration < span {
+		incident.Duration = span
+	}
+}
+
+// L7TimelineBounds returns the first and last bucket times of an incident timeline.
+func L7TimelineBounds(timeline []map[string]any) (first, last int64) {
+	for _, raw := range timeline {
+		n, ok := intFromAny(raw["t"])
+		t := int64(n)
+		if !ok || t <= 0 {
+			continue
+		}
+		if first == 0 || t < first {
+			first = t
+		}
+		if t > last {
+			last = t
+		}
+	}
+	return first, last
 }
 
 func unixToTime(sec int64) time.Time {

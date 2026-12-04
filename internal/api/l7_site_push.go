@@ -681,6 +681,7 @@ type l7SiteConfigPayload struct {
 	HTTPSPorts       []listeningPortPayloadL7  `json:"https_ports"`
 	UpstreamServers  []upstreamServerPayloadL7 `json:"upstream_servers"`
 	OriginRoutes     l7OriginRoutesPayload     `json:"origin_routes"`
+	Shield           *l7ShieldPayload          `json:"shield,omitempty"`
 }
 
 type siteL7Stores struct {
@@ -698,6 +699,10 @@ type siteL7Stores struct {
 	compressSettings   store.CompressStore
 	siteListeningPorts store.SiteListeningPortStore
 	originRoutes       store.SiteOriginRouteStore
+	shieldSettings     store.ShieldSettingsStore
+	shieldFilters      store.ShieldRequestFilterStore
+	shieldUserBlocks   store.ShieldUserBlockStore
+	shieldSharing      store.ShieldSharingStore
 }
 
 func buildL7SiteWafRules(
@@ -811,6 +816,15 @@ func buildL7SiteConfigPayload(
 		sslCertKey = ""
 	}
 
+	var shield *l7ShieldPayload
+	if deps.shieldSettings != nil {
+		built, shieldErr := buildL7ShieldPayload(ctx, site, deps)
+		if shieldErr != nil {
+			return l7SiteConfigPayload{}, shieldErr
+		}
+		shield = &built
+	}
+
 	return l7SiteConfigPayload{
 		ServerID: edgeServerID,
 		SiteID:   site.ID,
@@ -827,6 +841,7 @@ func buildL7SiteConfigPayload(
 		HTTPSPorts:       httpsPorts,
 		UpstreamServers:  upstreamServersToL7Payload(edgeServerID, upstreamList),
 		OriginRoutes:     originRoutes,
+		Shield:           shield,
 	}, nil
 }
 

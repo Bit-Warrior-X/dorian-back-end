@@ -120,6 +120,45 @@ func main() {
 		applog.Errorf("api", "startup_failed", map[string]any{"step": "l7_guard_settings_schema", "error": err.Error()})
 		os.Exit(1)
 	}
+	shieldSettingsStore := store.NewShieldSettingsStore(connection)
+	if err := shieldSettingsStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_settings_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	shieldUserBlockStore := store.NewShieldUserBlockStore(connection)
+	if err := shieldUserBlockStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_user_blocks_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	shieldSharingStore := store.NewShieldSharingStore(connection)
+	if err := shieldSharingStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_sharing_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	shieldFilterStore := store.NewShieldRequestFilterStore(connection)
+	if err := shieldFilterStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_request_filters_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	shieldDecisionStore := store.NewShieldDecisionStore(connection)
+	if err := shieldDecisionStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_decisions_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	shieldCLIStore := store.NewShieldCLIStore(connection)
+	if err := shieldCLIStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_cli_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	shieldFeedStore := store.NewShieldFeedStore(connection)
+	if err := shieldFeedStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "shield_feed_status_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	if err := securityEventStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "security_events_schema", "error": err.Error()})
+		os.Exit(1)
+	}
 	l7AttackStore := store.NewL7AttackStore(connection)
 	if err := l7AttackStore.EnsureSchema(ctx); err != nil {
 		applog.Errorf("api", "startup_failed", map[string]any{"step": "l7_attacks_schema", "error": err.Error()})
@@ -164,7 +203,7 @@ func main() {
 		Lockout:            time.Duration(cfg.LoginLockoutMinutes) * time.Minute,
 	})
 	certIssuer := acme.NewIssuer(cfg, siteStore)
-	handler := api.NewRouter(ctx, cfg, userStore, mfaStore, loginThrottleStore, serverStore, l4Store, l4WhitelistStore, l4BlacklistStore, l4LiveAttackStore, l4AttackStatsStore, l7BlockEventStore, securityEventStore, serverTrafficStatsStore, wafWhitelistStore, wafBlacklistStore, wafGeoStore, wafAntiCcStore, wafAntiHeaderStore, wafIntervalStore, wafSecondStore, wafResponseStore, wafUserAgentStore, upstreamStore, listeningPortStore, cacheRuleStore, compressStore, blacklistStore, siteStore, wafRuleStore, siteListeningPortStore, originRouteStore, l7GuardStore, l7AttackStore, hostMetricsSampleStore, auditLogStore, apiTokenStore, licensePlanStore, notificationStore, authSessionStore, panelSettingsStore, userTokenStore, orderStore, certIssuer, connection)
+	handler := api.NewRouter(ctx, cfg, userStore, mfaStore, loginThrottleStore, serverStore, l4Store, l4WhitelistStore, l4BlacklistStore, l4LiveAttackStore, l4AttackStatsStore, l7BlockEventStore, securityEventStore, serverTrafficStatsStore, wafWhitelistStore, wafBlacklistStore, wafGeoStore, wafAntiCcStore, wafAntiHeaderStore, wafIntervalStore, wafSecondStore, wafResponseStore, wafUserAgentStore, upstreamStore, listeningPortStore, cacheRuleStore, compressStore, blacklistStore, siteStore, wafRuleStore, siteListeningPortStore, originRouteStore, l7GuardStore, l7AttackStore, hostMetricsSampleStore, shieldSettingsStore, shieldUserBlockStore, shieldSharingStore, shieldFilterStore, shieldDecisionStore, shieldCLIStore, shieldFeedStore, auditLogStore, apiTokenStore, licensePlanStore, notificationStore, authSessionStore, panelSettingsStore, userTokenStore, orderStore, certIssuer, connection)
 
 	// Closed Sparta/Athens buckets are pushed by Angelos via report_edge_metrics.
 	// Keep the Athens :9000 scrape worker available only when explicitly enabled.

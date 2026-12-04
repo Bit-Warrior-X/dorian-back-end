@@ -101,10 +101,7 @@ func analyticsLogFilesHandler(servers store.ServerStore) http.HandlerFunc {
 			"serverId": serverID,
 			"layer":    layer,
 			"files":    items,
-			"roots": map[string]string{
-				"l4": "/usr/local/share/dorian/sparta/logs",
-				"l7": "/usr/local/share/dorian/athens/nginx/logs/access",
-			},
+			"roots":    remotesvc.EdgeLogRoots(files),
 		})
 	}
 }

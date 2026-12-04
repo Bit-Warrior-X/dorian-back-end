@@ -12,12 +12,6 @@ import (
 	"time"
 )
 
-const (
-	athensAccessLogDir  = "/usr/local/share/dorian/athens/nginx/logs/access"
-	athensErrorLogPath  = "/usr/local/share/dorian/athens/nginx/logs/athens_error.log"
-	spartaHourlyLogDir  = "/usr/local/share/dorian/sparta/logs"
-)
-
 var (
 	athensHourlyName = regexp.MustCompile(`^access-(\d{4}-\d{2}-\d{2}T\d{2})\.ndjson$`)
 	spartaHourlyName = regexp.MustCompile(`^sparta-(\d{8})-(\d{2})\.log$`)
@@ -65,28 +59,22 @@ func ListEdgeHourlyLogs(ctx context.Context, target SSHTarget, layer string) ([]
 	}
 	defer client.Close()
 
+	// find -H follows the start directory when the edge left a compatibility symlink.
 	parts := make([]string, 0, 3)
 	if layer == "l7" || layer == "all" {
 		parts = append(parts,
-			fmt.Sprintf(
-				`find %s -maxdepth 1 -type f -name 'access-*.ndjson' ! -name '.*' -printf 'l7\thourly\t%%s\t%%TY-%%Tm-%%TdT%%TH:%%TM:%%TS\t%%p\n' 2>/dev/null`,
-				athensAccessLogDir,
-			),
+			shPickDir("A", athensAccessLogDir, athensAccessLogDirLegacy)+
+				`find -H "$A" -maxdepth 1 -type f -name 'access-*.ndjson' ! -name '.*' -printf 'l7\thourly\t%s\t%TY-%Tm-%TdT%TH:%TM:%TS\t%p\n' 2>/dev/null`,
 		)
 	}
 	if layer == "l4" || layer == "all" {
 		parts = append(parts,
-			fmt.Sprintf(
-				`find %s -maxdepth 1 -type f -name 'sparta-*.log' -printf 'l4\thourly\t%%s\t%%TY-%%Tm-%%TdT%%TH:%%TM:%%TS\t%%p\n' 2>/dev/null`,
-				spartaHourlyLogDir,
-			),
-			fmt.Sprintf(
-				`find %s/attacks -maxdepth 1 -type f -name '*-req_*.log' -printf 'l4\tattack\t%%s\t%%TY-%%Tm-%%TdT%%TH:%%TM:%%TS\t%%p\n' 2>/dev/null`,
-				spartaHourlyLogDir,
-			),
+			shPickDir("S", spartaHourlyLogDir, spartaHourlyLogDirLegacy)+
+				`find -H "$S" -maxdepth 1 -type f -name 'sparta-*.log' -printf 'l4\thourly\t%s\t%TY-%Tm-%TdT%TH:%TM:%TS\t%p\n' 2>/dev/null; `+
+				`find -H "$S/attacks" -maxdepth 1 -type f -name '*-req_*.log' -printf 'l4\tattack\t%s\t%TY-%Tm-%TdT%TH:%TM:%TS\t%p\n' 2>/dev/null`,
 		)
 	}
-	script := fmt.Sprintf(`timeout 20 sh -c %q`, strings.Join(parts, "; "))
+	script := "timeout 20 sh -c " + shSingleQuote(strings.Join(parts, "; "))
 	out, err := runRemoteScript(client, script)
 	body := strings.TrimSpace(string(out))
 	if err != nil && body == "" {
@@ -169,16 +157,14 @@ func AllowedEdgeLogPath(filePath string) bool {
 		return false
 	}
 	name := path.Base(filePath)
-	switch {
-	case strings.HasPrefix(filePath, athensAccessLogDir+"/"):
+	dir := path.Dir(filePath)
+	switch dir {
+	case athensAccessLogDir, athensAccessLogDirLegacy:
 		return athensHourlyName.MatchString(name)
-	case strings.HasPrefix(filePath, spartaHourlyLogDir+"/attacks/"):
+	case spartaAttackLogDir, spartaAttackLogDirShare:
 		return spartaAttackName.MatchString(name)
-	case strings.HasPrefix(filePath, spartaHourlyLogDir+"/"):
-		if name == "latest.log" {
-			return true
-		}
-		return spartaHourlyName.MatchString(name)
+	case spartaHourlyLogDir, spartaHourlyLogDirLegacy:
+		return name == "latest.log" || spartaHourlyName.MatchString(name)
 	default:
 		return false
 	}
@@ -333,9 +319,9 @@ func TailAthensErrorLog(ctx context.Context, target SSHTarget, lines int) ([]str
 	}
 	defer client.Close()
 
-	script := fmt.Sprintf(
-		`timeout 4 sh -c 'f=%q; [ -f "$f" ] || exit 0; tail -n %d -- "$f"'`,
-		athensErrorLogPath, lines,
+	script := "timeout 4 sh -c " + shSingleQuote(
+		shPickFile("f", athensErrorLogPath, athensErrorLogLegacy)+
+			fmt.Sprintf(`[ -f "$f" ] || exit 0; tail -n %d -- "$f"`, lines),
 	)
 	out, err := runRemoteScript(client, script)
 	body := strings.TrimSpace(string(out))

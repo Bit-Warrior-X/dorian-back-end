@@ -11,13 +11,6 @@ import (
 	"time"
 )
 
-const (
-	spartaLogDir             = "/usr/local/share/dorian/sparta/logs"
-	spartaLatestLogPath      = spartaLogDir + "/latest.log"
-	spartaAttackLogDir       = spartaLogDir + "/attacks"
-	spartaAttackLogDirLegacy = "/var/log/sparta/attacks"
-)
-
 var (
 	spartaReqIDPattern    = regexp.MustCompile(`(?i)^(?:req_)?([0-9]{6,32})$`)
 	spartaArchiveStarted  = regexp.MustCompile(`(?i)^ARCHIVE_STARTED\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\s*$`)
@@ -46,7 +39,7 @@ type SpartaAttackArchive struct {
 }
 
 // ReadSpartaAttackArchive loads counter lines from Sparta's per-attack archive file
-// on the edge: /usr/local/share/dorian/sparta/logs/attacks/YYYYMMDD-HHMMSS-req_<id>.log
+// on the edge: /usr/local/share/dorian/logs/sparta/attacks/YYYYMMDD-HHMMSS-req_<id>.log
 //
 // match is an extended regex applied on the edge (must not contain a single quote).
 // Returns the newest matching lines up to maxLines. Missing files yield an empty
@@ -399,21 +392,22 @@ func StreamSpartaAttackArchive(ctx context.Context, target SSHTarget, filePath s
 // the current or legacy attacks directory. id must already be sanitized.
 func spartaFindAttackArchiveShell(id string) string {
 	return fmt.Sprintf(
-		`f=; for d in %s %s; do `+
+		`f=; for d in %s %s %s; do `+
 			`f=$(ls -1 "$d"/*-req_%s.log 2>/dev/null | head -n 1); `+
 			`[ -n "$f" ] || f=$(ls -1 "$d"/*-%s.log 2>/dev/null | head -n 1); `+
 			`[ -n "$f" ] && break; done`,
-		spartaAttackLogDir, spartaAttackLogDirLegacy, id, id,
+		spartaAttackLogDir, spartaAttackLogDirShare, spartaAttackLogDirVarLog, id, id,
 	)
 }
 
 func spartaAllowedAttackArchivePath(filePath string) bool {
 	return strings.HasPrefix(filePath, spartaAttackLogDir+"/") ||
-		strings.HasPrefix(filePath, spartaAttackLogDirLegacy+"/")
+		strings.HasPrefix(filePath, spartaAttackLogDirShare+"/") ||
+		strings.HasPrefix(filePath, spartaAttackLogDirVarLog+"/")
 }
 
 // TailSpartaLatestLog returns the newest lines from Sparta's live log file
-// (/usr/local/share/dorian/sparta/logs/latest.log).
+// (/usr/local/share/dorian/logs/sparta/latest.log, legacy sparta/logs/latest.log).
 func TailSpartaLatestLog(ctx context.Context, target SSHTarget, lines int) ([]string, error) {
 	if lines <= 0 || lines > 200 {
 		lines = 80
@@ -424,9 +418,9 @@ func TailSpartaLatestLog(ctx context.Context, target SSHTarget, lines int) ([]st
 	}
 	defer client.Close()
 
-	script := fmt.Sprintf(
-		`timeout 4 sh -c 'f=%q; [ -f "$f" ] || exit 0; tail -n %d -- "$f"'`,
-		spartaLatestLogPath, lines,
+	script := "timeout 4 sh -c " + shSingleQuote(
+		shPickFile("f", spartaLatestLogPath, spartaLatestLogLegacy)+
+			fmt.Sprintf(`[ -f "$f" ] || exit 0; tail -n %d -- "$f"`, lines),
 	)
 	out, err := runRemoteScript(client, script)
 	body := strings.TrimSpace(string(out))

@@ -345,6 +345,13 @@ func registerRoutes(
 	l7Guard store.L7GuardStore,
 	l7Attacks store.L7AttackStore,
 	hostSamples store.HostMetricsSampleStore,
+	shieldSettings store.ShieldSettingsStore,
+	shieldUserBlocks store.ShieldUserBlockStore,
+	shieldSharing store.ShieldSharingStore,
+	shieldFilters store.ShieldRequestFilterStore,
+	shieldDecisions store.ShieldDecisionStore,
+	shieldCLI store.ShieldCLIStore,
+	shieldFeeds store.ShieldFeedStore,
 	certIssuer *acme.Issuer,
 	dbConn *sql.DB,
 ) {
@@ -357,15 +364,24 @@ func registerRoutes(
 	mux.HandleFunc("/report_l7_attack", reportL7AttackHandler(servers, securityEvents, l7Attacks, hostSamples))
 	mux.HandleFunc("/api/report_l7_attack", reportL7AttackHandler(servers, securityEvents, l7Attacks, hostSamples))
 	mux.HandleFunc("/api/v1/report_l7_attack", reportL7AttackHandler(servers, securityEvents, l7Attacks, hostSamples))
-	mux.HandleFunc("/report_edge_configure", reportEdgeConfigureHandler(servers, l4, l4Whitelist, l4Blacklist, listeningPorts, blacklist, sites, upstreamServers, compressSettings, siteListeningPorts, l7BlockEvents, l7Guard))
-	mux.HandleFunc("/api/report_edge_configure", reportEdgeConfigureHandler(servers, l4, l4Whitelist, l4Blacklist, listeningPorts, blacklist, sites, upstreamServers, compressSettings, siteListeningPorts, l7BlockEvents, l7Guard))
-	mux.HandleFunc("/api/v1/report_edge_configure", reportEdgeConfigureHandler(servers, l4, l4Whitelist, l4Blacklist, listeningPorts, blacklist, sites, upstreamServers, compressSettings, siteListeningPorts, l7BlockEvents, l7Guard))
+	mux.HandleFunc("/report_edge_configure", reportEdgeConfigureHandler(servers, l4, l4Whitelist, l4Blacklist, listeningPorts, blacklist, sites, upstreamServers, compressSettings, siteListeningPorts, l7BlockEvents, l7Guard, shieldFeeds))
+	mux.HandleFunc("/api/report_edge_configure", reportEdgeConfigureHandler(servers, l4, l4Whitelist, l4Blacklist, listeningPorts, blacklist, sites, upstreamServers, compressSettings, siteListeningPorts, l7BlockEvents, l7Guard, shieldFeeds))
+	mux.HandleFunc("/api/v1/report_edge_configure", reportEdgeConfigureHandler(servers, l4, l4Whitelist, l4Blacklist, listeningPorts, blacklist, sites, upstreamServers, compressSettings, siteListeningPorts, l7BlockEvents, l7Guard, shieldFeeds))
 	mux.HandleFunc("/report_cache_hit", reportCacheHitHandler(servers, serverTrafficStats))
 	mux.HandleFunc("/api/report_cache_hit", reportCacheHitHandler(servers, serverTrafficStats))
 	mux.HandleFunc("/api/v1/report_cache_hit", reportCacheHitHandler(servers, serverTrafficStats))
 	mux.HandleFunc("/report_edge_metrics", reportEdgeMetricsHandler(servers, dbConn))
 	mux.HandleFunc("/api/report_edge_metrics", reportEdgeMetricsHandler(servers, dbConn))
 	mux.HandleFunc("/api/v1/report_edge_metrics", reportEdgeMetricsHandler(servers, dbConn))
+	mux.HandleFunc("/report_sharing_event", reportSharingEventHandler(servers, shieldSharing))
+	mux.HandleFunc("/api/report_sharing_event", reportSharingEventHandler(servers, shieldSharing))
+	mux.HandleFunc("/api/v1/report_sharing_event", reportSharingEventHandler(servers, shieldSharing))
+	mux.HandleFunc("/report_mac_scan", reportMacScanHandler(servers, shieldSharing))
+	mux.HandleFunc("/api/report_mac_scan", reportMacScanHandler(servers, shieldSharing))
+	mux.HandleFunc("/api/v1/report_mac_scan", reportMacScanHandler(servers, shieldSharing))
+	mux.HandleFunc("/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions))
+	mux.HandleFunc("/api/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions))
+	mux.HandleFunc("/api/v1/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions))
 	mux.HandleFunc("/dashboard/summary", dashboardSummaryHandler(users, servers, sites, blacklist, securityEvents, serverTrafficStats))
 	mux.HandleFunc("/api/v1/dashboard/summary", dashboardSummaryHandler(users, servers, sites, blacklist, securityEvents, serverTrafficStats))
 	mux.HandleFunc("/dashboard/security-events", dashboardSecurityEventsHandler(securityEvents))
@@ -375,16 +391,16 @@ func registerRoutes(
 	mux.HandleFunc("/api/v1/analytics/attacks", analyticsAttacksHandler(securityEvents, sites))
 	mux.HandleFunc("/dashboard/attacks", analyticsAttacksHandler(securityEvents, sites))
 	mux.HandleFunc("/api/v1/dashboard/attacks", analyticsAttacksHandler(securityEvents, sites))
-	mux.HandleFunc("/dashboard/attack-console", attackConsoleHandler(securityEvents, servers, l4AttackStats, l7Attacks, hostSamples))
-	mux.HandleFunc("/api/v1/dashboard/attack-console", attackConsoleHandler(securityEvents, servers, l4AttackStats, l7Attacks, hostSamples))
+	mux.HandleFunc("/dashboard/attack-console", attackConsoleHandler(securityEvents, servers, l4AttackStats, l7Attacks, hostSamples, serverTrafficStats))
+	mux.HandleFunc("/api/v1/dashboard/attack-console", attackConsoleHandler(securityEvents, servers, l4AttackStats, l7Attacks, hostSamples, serverTrafficStats))
 	mux.HandleFunc("/dashboard/attack-console/sources", attackConsoleSourcesHandler(securityEvents))
 	mux.HandleFunc("/api/v1/dashboard/attack-console/sources", attackConsoleSourcesHandler(securityEvents))
 	mux.HandleFunc("/dashboard/attack-console/sparta-log", attackConsoleSpartaLogHandler(securityEvents, servers))
 	mux.HandleFunc("/api/v1/dashboard/attack-console/sparta-log", attackConsoleSpartaLogHandler(securityEvents, servers))
-	mux.HandleFunc("/dashboard/attack-console/sparta-archive", attackConsoleArchiveHandler(securityEvents, servers))
-	mux.HandleFunc("/api/v1/dashboard/attack-console/sparta-archive", attackConsoleArchiveHandler(securityEvents, servers))
-	mux.HandleFunc("/dashboard/attack-console/sparta-archive/download", attackConsoleArchiveDownloadHandler(securityEvents, servers))
-	mux.HandleFunc("/api/v1/dashboard/attack-console/sparta-archive/download", attackConsoleArchiveDownloadHandler(securityEvents, servers))
+	mux.HandleFunc("/dashboard/attack-console/sparta-archive", attackConsoleArchiveHandler(securityEvents, servers, l7Attacks))
+	mux.HandleFunc("/api/v1/dashboard/attack-console/sparta-archive", attackConsoleArchiveHandler(securityEvents, servers, l7Attacks))
+	mux.HandleFunc("/dashboard/attack-console/sparta-archive/download", attackConsoleArchiveDownloadHandler(securityEvents, servers, l7Attacks))
+	mux.HandleFunc("/api/v1/dashboard/attack-console/sparta-archive/download", attackConsoleArchiveDownloadHandler(securityEvents, servers, l7Attacks))
 	mux.HandleFunc("/dashboard/bandwidth", dashboardBandwidthHandler(serverTrafficStats, sites))
 	mux.HandleFunc("/api/v1/dashboard/bandwidth", dashboardBandwidthHandler(serverTrafficStats, sites))
 	mux.HandleFunc("/dashboard/bandwidth-nic-rx", dashboardBandwidthNicRxHandler(serverTrafficStats, sites))
@@ -620,6 +636,10 @@ func registerRoutes(
 		compressSettings:   compressSettings,
 		siteListeningPorts: siteListeningPorts,
 		originRoutes:       originRoutes,
+		shieldSettings:     shieldSettings,
+		shieldFilters:      shieldFilters,
+		shieldUserBlocks:   shieldUserBlocks,
+		shieldSharing:      shieldSharing,
 	}
 	if certIssuer != nil {
 		certIssuer.SetAfterIssue(func(ctx context.Context, siteID int64) error {
@@ -632,7 +652,29 @@ func registerRoutes(
 		})
 	}
 	mux.HandleFunc("/sites", sitesHandler(sites, servers, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, cacheRules, compressSettings, siteListeningPorts, originRoutes, certIssuer, dbConn))
-	mux.HandleFunc("/sites/", restrictSiteDetail(sites, siteDetailHandler(sites, wafRules, servers, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, cacheRules, compressSettings, siteListeningPorts, originRoutes, certIssuer)))
+	siteCore := siteDetailHandler(sites, wafRules, servers, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, cacheRules, compressSettings, siteListeningPorts, originRoutes, certIssuer)
+	mux.HandleFunc("/sites/", restrictSiteDetail(sites, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tryHandleProtectionCheck(w, r, protectionCheckDeps{
+			sites:         sites,
+			wafWhitelist:  wafWhitelist,
+			wafBlacklist:  wafBlacklist,
+			wafGeo:        wafGeo,
+			wafAntiCc:     wafAntiCc,
+			wafAntiHeader: wafAntiHeader,
+			wafInterval:   wafInterval,
+			wafSecond:     wafSecond,
+			wafResponse:   wafResponse,
+			wafUserAgent:  wafUserAgent,
+			shield:        shieldSettings,
+			filters:       shieldFilters,
+		}) {
+			return
+		}
+		if tryHandleSiteShield(w, r, sites, servers, shieldSettings, shieldUserBlocks, shieldSharing, shieldFilters, shieldDecisions, shieldCLI, l7Guard, serverTrafficStats, shieldFeeds) {
+			return
+		}
+		siteCore.ServeHTTP(w, r)
+	})))
 	mux.HandleFunc("/waf-rules", wafRulesHandler(wafRules))
 	mux.HandleFunc("/waf-rules/profiles", protectionProfilesHandler(dbConn))
 	mux.HandleFunc("/waf-rules/", wafRuleDetailHandler(servers, sites, wafRules, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, cacheRules, compressSettings, siteListeningPorts))
@@ -689,6 +731,7 @@ type reportXdpPayload struct {
 	IP         string     `json:"ip"`
 	TTL        string     `json:"ttl"`
 	AttackType string     `json:"attack_type"`
+	EventID    string     `json:"event_id"`
 }
 
 // getBlocklistIPsPayload is the request shape for /api/get_blocklist_ips.
@@ -892,33 +935,39 @@ func reportXdpHandler(
 				//	writeError(w, http.StatusInternalServerError, "failed to store blacklist entry")
 				//	return
 				//}
+				title, description, _ := buildSecurityEvent(payload)
+				inserted, err := securityEvents.Record(r.Context(), server.ID, title, description, occurredAt, securityEventReport(payload))
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "failed to store security event")
+					return
+				}
+				if !inserted {
+					continue
+				}
 				if err := l4LiveAttack.Create(r.Context(), server.ID, payload.IP, payload.AttackType, occurredAt, payload.ReqID.String()); err != nil {
 					writeError(w, http.StatusInternalServerError, "failed to store l4 live attack")
 					return
 				}
-				title, description, ok := buildSecurityEvent(payload)
-				if ok {
-					if err := securityEvents.Create(r.Context(), server.ID, title, description, occurredAt, securityEventReport(payload)); err != nil {
-						writeError(w, http.StatusInternalServerError, "failed to store security event")
-						return
-					}
-				}
 				continue
 			}
 
+			if isLicenseHeartbeat(payload) {
+				continue
+			}
 			title, description, ok := buildSecurityEvent(payload)
 			if !ok {
 				writeError(w, http.StatusBadRequest, "unsupported command or data")
 				return
 			}
 
-			if err := securityEvents.Create(r.Context(), server.ID, title, description, occurredAt, securityEventReport(payload)); err != nil {
+			inserted, err := securityEvents.Record(r.Context(), server.ID, title, description, occurredAt, securityEventReport(payload))
+			if err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to store security event")
 				return
 			}
 			// Capture host load while the L4 flood is live — waiting for the
 			// minute sampler often misses short Sparta fragments entirely.
-			if hostSamples != nil && strings.EqualFold(payload.Command, "report_attack") &&
+			if inserted && hostSamples != nil && strings.EqualFold(payload.Command, "report_attack") &&
 				strings.EqualFold(payload.Data, "attack_start") {
 				go sampleAttackHostMetrics(server.ID, servers, hostSamples)
 			}
@@ -964,6 +1013,15 @@ func decodeXdpPayloads(body []byte) ([]reportXdpPayload, error) {
 	return payloads, nil
 }
 
+// isLicenseHeartbeat is a healthy report_license state: acknowledged, not stored.
+func isLicenseHeartbeat(payload reportXdpPayload) bool {
+	if !strings.EqualFold(payload.Command, "report_license") {
+		return false
+	}
+	data := strings.ToLower(strings.TrimSpace(payload.Data))
+	return data == "" || data == "active"
+}
+
 func securityEventReport(payload reportXdpPayload) store.SecurityEventReport {
 	return store.SecurityEventReport{
 		Command:    payload.Command,
@@ -972,6 +1030,7 @@ func securityEventReport(payload reportXdpPayload) store.SecurityEventReport {
 		AttackType: payload.AttackType,
 		Data:       payload.Data,
 		ReqID:      payload.ReqID.String(),
+		EventID:    payload.EventID,
 	}
 }
 
@@ -6882,10 +6941,10 @@ func userHandler(account *accountServices, users store.UserStore) http.HandlerFu
 				payload.Status = existing.Status
 				payload.ServerIDs = existing.ServerIDs
 			}
-			// Changing your own password requires the current one; admins resetting
-			// someone else's password do not, and neither do accounts that never had
-			// one (created through Google/GitHub/SSO).
-			if payload.Password != "" && hasPrincipal && principal.UserID == id {
+			// Changing your own password or sign-in email requires the current
+			// password; admins editing someone else do not, and neither do accounts
+			// that never had one (created through Google/GitHub/SSO).
+			if hasPrincipal && principal.UserID == id {
 				self, err := users.FindByID(r.Context(), id)
 				if err != nil {
 					if store.IsNotFound(err) {
@@ -6895,8 +6954,9 @@ func userHandler(account *accountServices, users store.UserStore) http.HandlerFu
 					writeError(w, http.StatusInternalServerError, "failed to load user")
 					return
 				}
+				sensitive := payload.Password != "" || !strings.EqualFold(strings.TrimSpace(self.Email), payload.Email)
 				matches := true
-				if self.HasPassword {
+				if sensitive && self.HasPassword {
 					matches, err = users.VerifyPassword(r.Context(), id, payload.CurrentPassword)
 				}
 				if err != nil {

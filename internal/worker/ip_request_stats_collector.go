@@ -1821,7 +1821,7 @@ func insertSiteTrafficBucket(ctx context.Context, dbConn *sql.DB, serverID int64
 			bucket,
 			p.TrafficL7Rx/1024,
 			p.TrafficL7Tx/1024,
-			// Angelos reports bandwidth as bytes/sec; store KB/s to match server_traffic_stats.
+			// The edge reports bandwidth as bits/sec; stored ÷1024 to match server_traffic_stats.
 			int64(math.Round(p.BandwidthL7Rx/1024)),
 			int64(math.Round(p.BandwidthL7Tx/1024)),
 			p.RequestCount,

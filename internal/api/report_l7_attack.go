@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,6 +126,7 @@ func reportL7AttackHandler(
 				}
 			}
 
+			normalizeL7IncidentClocks(&payload.Attack)
 			record, err := l7Attacks.Upsert(r.Context(), server.ID, data, payload.Attack)
 			if err != nil {
 				if store.IsNotFound(err) {
@@ -141,7 +143,7 @@ func reportL7AttackHandler(
 				go sampleAttackHostMetrics(server.ID, servers, hostSamples)
 			}
 
-			if err := ensureL7AttackSecurityEvents(r, securityEvents, server.ID, data, reqID, occurredAt, record); err != nil {
+			if err := ensureL7AttackSecurityEvents(r.Context(), securityEvents, server.ID, data, reqID, occurredAt, record); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to store security event")
 				return
 			}
@@ -204,7 +206,7 @@ func decodeL7AttackPayloads(body []byte) ([]reportL7AttackPayload, error) {
 // in which case a synthetic attack_start is inserted so the UI can open promptly.
 // Stop without a prior start also backfills start (Angelos catch-up path).
 func ensureL7AttackSecurityEvents(
-	r *http.Request,
+	ctx context.Context,
 	securityEvents store.SecurityEventStore,
 	serverID int64,
 	data, reqID string,
@@ -212,7 +214,7 @@ func ensureL7AttackSecurityEvents(
 	record store.L7AttackRecord,
 ) error {
 	hasStart, hasStop := false, false
-	if period, err := securityEvents.GetPeriod(r.Context(), reqID); err == nil {
+	if period, err := securityEvents.GetPeriod(ctx, reqID); err == nil {
 		for _, event := range period.Events {
 			switch strings.ToLower(strings.TrimSpace(event.Data)) {
 			case "attack_start":
@@ -234,7 +236,7 @@ func ensureL7AttackSecurityEvents(
 			ReqID:      reqID,
 			TTL:        strconv.Itoa(record.UniqueIPs),
 		}
-		return securityEvents.Create(r.Context(), serverID, title, description, at, report)
+		return securityEvents.Create(ctx, serverID, title, description, at, report)
 	}
 
 	needStart := !hasStart && (data == "attack_start" || data == "attack_update" || data == "attack_stop")

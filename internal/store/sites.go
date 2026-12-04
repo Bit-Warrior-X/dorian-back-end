@@ -525,7 +525,7 @@ func (store *siteStore) siteExists(ctx context.Context, id int64) (bool, error) 
 }
 
 // attachCurrentBandwidth fills CurrentBandwidth from the latest site_traffic_stats
-// egress sample (bandwidth_l7_tx, KB/s). sites.bandwidth remains the unused ceiling.
+// egress sample (bandwidth_l7_tx: edge bits/s divided by 1024). sites.bandwidth remains the unused ceiling.
 func (store *siteStore) attachCurrentBandwidth(ctx context.Context, sites []Site) error {
 	if len(sites) == 0 {
 		return nil
@@ -821,7 +821,31 @@ func (store *siteStore) ForkPredefinedWafForSite(ctx context.Context, siteID int
 		return Site{}, err
 	}
 
+	store.removeOrphanForks(ctx, copyName, dup.ID, wafRules)
 	return store.Get(ctx, siteID)
+}
+
+// removeOrphanForks deletes earlier unassigned copies with the same per-site name,
+// so re-forking a profile does not pile up identical rule sets.
+func (store *siteStore) removeOrphanForks(ctx context.Context, name string, keepID int64, wafRules WafRuleStore) {
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT wr.id FROM waf_rule wr
+		WHERE wr.name = ? AND LOWER(wr.role) = 'custom' AND wr.id <> ?
+		  AND NOT EXISTS (SELECT 1 FROM sites s WHERE s.waf_id = wr.id)`, name, keepID)
+	if err != nil {
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		_ = wafRules.Delete(ctx, id)
+	}
 }
 
 func IsDuplicateDomain(err error) bool {

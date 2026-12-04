@@ -144,12 +144,17 @@ func (store *wafAntiCcStore) Update(ctx context.Context, wafRuleID, ruleID int64
 		}
 		return WafAntiCcRule{}, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
+	if err := wafUpdateAffected(result, func() (bool, error) {
+		var id int64
+		scanErr := store.db.QueryRowContext(ctx, `
+			SELECT id FROM waf_anticc WHERE id = ? AND waf_rule_id = ?`,
+			ruleID, wafRuleID).Scan(&id)
+		if scanErr == sql.ErrNoRows {
+			return false, nil
+		}
+		return scanErr == nil, scanErr
+	}); err != nil {
 		return WafAntiCcRule{}, err
-	}
-	if affected == 0 {
-		return WafAntiCcRule{}, errNotFound
 	}
 
 	return WafAntiCcRule{

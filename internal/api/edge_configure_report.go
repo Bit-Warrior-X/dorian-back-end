@@ -26,6 +26,15 @@ type edgeConfigureReportPayload struct {
 	Blocklist               []edgeL4BlocklistEntry `json:"blocklist"`
 	L4                      edgeL4ConfigureSection `json:"l4"`
 	L7                      edgeL7ConfigureSection `json:"l7"`
+	ShieldFeeds             *edgeShieldFeedsReport `json:"shield_feeds"`
+}
+
+// edgeShieldFeedsReport is Spamhaus/FireHOL sync health from the edge.
+type edgeShieldFeedsReport struct {
+	OK         bool                       `json:"ok"`
+	TotalCIDRs flexibleInt64              `json:"total_cidrs"`
+	UpdatedAt  flexibleString             `json:"updated_at"`
+	Feeds      map[string]flexibleInt64   `json:"feeds"`
 }
 
 type edgeL4WhitelistEntry struct {
@@ -133,6 +142,7 @@ func reportEdgeConfigureHandler(
 	siteListeningPorts store.SiteListeningPortStore,
 	l7BlockEvents store.L7BlockEventStore,
 	l7Guard store.L7GuardStore,
+	shieldFeeds store.ShieldFeedStore,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -373,6 +383,29 @@ func reportEdgeConfigureHandler(
 				log.Printf("[api] report_edge_configure serverID=%d site %d listening selection sync failed: %v", server.ID, siteID, err)
 			}
 			result.SitesTouched++
+		}
+
+		if shieldFeeds != nil && payload.ShieldFeeds != nil {
+			feedMap := make(map[string]int, len(payload.ShieldFeeds.Feeds))
+			for name, count := range payload.ShieldFeeds.Feeds {
+				feedMap[name] = int(count.Int64())
+			}
+			status := store.ShieldFeedStatus{
+				ServerID:   server.ID,
+				OK:         payload.ShieldFeeds.OK,
+				TotalCIDRs: int(payload.ShieldFeeds.TotalCIDRs.Int64()),
+				Feeds:      feedMap,
+			}
+			if raw := strings.TrimSpace(payload.ShieldFeeds.UpdatedAt.String()); raw != "" {
+				if t, err := time.Parse(time.RFC3339, raw); err == nil {
+					status.UpdatedAt = &t
+				} else if t, err := time.Parse("2006-01-02 15:04:05", raw); err == nil {
+					status.UpdatedAt = &t
+				}
+			}
+			if err := shieldFeeds.Upsert(r.Context(), server.ID, status); err != nil {
+				log.Printf("[api] report_edge_configure serverID=%d shield_feeds upsert failed: %v", server.ID, err)
+			}
 		}
 
 		log.Printf(

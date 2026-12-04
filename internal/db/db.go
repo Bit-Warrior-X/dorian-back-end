@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -13,13 +14,20 @@ import (
 func Open(cfg config.Config) (*sql.DB, error) {
 	dsn := cfg.DSN
 	if dsn == "" {
-		dsn = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true",
+		dsn = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&clientFoundRows=true",
 			cfg.DBUser,
 			cfg.DBPassword,
 			cfg.DBHost,
 			cfg.DBPort,
 			cfg.DBName,
 		)
+	} else if !strings.Contains(dsn, "clientFoundRows=") {
+		// Keep no-op UPDATE RowsAffected accurate for WAF/Protect quick tuning.
+		if strings.Contains(dsn, "?") {
+			dsn += "&clientFoundRows=true"
+		} else {
+			dsn += "?clientFoundRows=true"
+		}
 	}
 
 	db, err := sql.Open("mysql", dsn)

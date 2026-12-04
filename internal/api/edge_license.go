@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -233,10 +235,8 @@ func installEdgeSiteLicense(ctx context.Context, server store.ServerView, siteID
 	}
 
 	// Prefer signed dorian.v2 site token (PANEL_EDGE_LICENSE_INTEGRATION §3.3).
-	if token, mintErr := mintSiteEntitlement(ctx, server, siteID, kind, expiresAt); mintErr != nil {
-		log.Printf("[api] edge site license server=%d site=%d: mint_site_entitlement failed (%v); falling back to classic JSON",
-			server.ID, siteID, mintErr)
-	} else {
+	token, mintErr := mintSiteEntitlement(ctx, server, siteID, kind, expiresAt)
+	if mintErr == nil {
 		v2Err := postEdgeSiteLicense(ctx, server, edgeSiteLicenseInstallRequest{
 			Token:   strings.TrimSpace(server.Token),
 			SiteID:  siteID,
@@ -246,17 +246,47 @@ func installEdgeSiteLicense(ctx context.Context, server store.ServerView, siteID
 		if v2Err == nil {
 			return nil
 		}
+		// Missing /API/license/sites on very old Angelos — callers may fail-open.
 		if edgeLicenseAPIUnsupported(v2Err) {
 			return v2Err
 		}
+		// Non-400 errors (403/402/5xx) are real failures; do not downgrade to classic.
 		if !isEdgeLicenseBadRequest(v2Err) {
 			return v2Err
 		}
-		log.Printf("[api] edge site license server=%d site=%d: dorian.v2 rejected (%v); falling back to classic JSON",
+		log.Printf("[api] edge site license server=%d site=%d: dorian.v2 rejected (%v); trying classic JSON for older Angelos",
 			server.ID, siteID, v2Err)
+	} else {
+		log.Printf("[api] edge site license server=%d site=%d: mint_site_entitlement failed (%v); trying classic JSON for older Angelos",
+			server.ID, siteID, mintErr)
 	}
 
 	// Older Angelos (pre-dorian.v2) expects an unsigned license object → sites/<id>.lic.
+	classicErr := postClassicEdgeSiteLicense(ctx, server, siteID, kind, state, expiresAt, machineID)
+	if classicErr == nil {
+		return nil
+	}
+
+	// Modern Angelos rejects unsigned licenses. Prefer the mint failure so operators
+	// fix deploy_license / signing keys instead of chasing a misleading "Unsigned…" toast.
+	if edgeRequiresSignedSiteLicense(classicErr) {
+		if mintErr != nil {
+			return mintErr
+		}
+		return fmt.Errorf("edge requires dorian.v2 site license (unsigned classic install rejected): %w", classicErr)
+	}
+	return classicErr
+}
+
+func postClassicEdgeSiteLicense(
+	ctx context.Context,
+	server store.ServerView,
+	siteID int64,
+	kind string,
+	state string,
+	expiresAt time.Time,
+	machineID string,
+) error {
 	classic := map[string]any{
 		"token":   strings.TrimSpace(server.Token),
 		"site_id": siteID,
@@ -290,6 +320,18 @@ func installEdgeSiteLicense(ctx context.Context, server store.ServerView, siteID
 		}
 	}
 	return nil
+}
+
+func edgeRequiresSignedSiteLicense(err error) bool {
+	var edgeErr *edgeLicenseHTTPError
+	if !errorsAsEdgeLicense(err, &edgeErr) || edgeErr == nil {
+		return strings.Contains(strings.ToLower(err.Error()), "unsigned site license") ||
+			strings.Contains(strings.ToLower(err.Error()), "format=dorian.v2")
+	}
+	body := strings.ToLower(edgeErr.Body + " " + edgeErr.Error())
+	return strings.Contains(body, "unsigned site license") ||
+		strings.Contains(body, "format=dorian.v2") ||
+		strings.Contains(body, "send format=dorian.v2")
 }
 
 func postEdgeSiteLicense(ctx context.Context, server store.ServerView, payload edgeSiteLicenseInstallRequest) error {
@@ -418,7 +460,7 @@ func isEdgeLicenseBadRequest(err error) bool {
 func mintSiteEntitlement(ctx context.Context, server store.ServerView, siteID int64, kind string, expiresAt time.Time) (string, error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(panelDeployLicenseBaseURL), "/")
 	if baseURL == "" {
-		return "", fmt.Errorf("deploy license base url is not configured")
+		return "", fmt.Errorf("license server is not configured")
 	}
 	expUnix := expiresAt.UTC().Unix()
 	if expiresAt.IsZero() {
@@ -440,22 +482,50 @@ func mintSiteEntitlement(ctx context.Context, server store.ServerView, siteID in
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("mint_site_entitlement request failed: %w", err)
+		return "", licenseServerUnavailableError(err)
 	}
 	defer resp.Body.Close()
 	limited, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("mint_site_entitlement status %d: %s", resp.StatusCode, strings.TrimSpace(string(limited)))
+		if resp.StatusCode >= http.StatusInternalServerError {
+			return "", fmt.Errorf("license server is not working (HTTP %d)", resp.StatusCode)
+		}
+		return "", fmt.Errorf("license server rejected site entitlement (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(limited)))
 	}
 	var decoded mintSiteEntitlementResponse
 	if err := json.Unmarshal(limited, &decoded); err != nil {
-		return "", fmt.Errorf("decode mint_site_entitlement: %w", err)
+		return "", fmt.Errorf("license server returned an invalid site entitlement response")
 	}
 	token := strings.TrimSpace(decoded.License)
 	if token == "" || !strings.HasPrefix(token, "dorian.v2.") {
-		return "", fmt.Errorf("mint_site_entitlement returned empty or non-v2 token")
+		return "", fmt.Errorf("license server returned an invalid site entitlement token")
 	}
 	return token, nil
+}
+
+func licenseServerUnavailableError(err error) error {
+	if err == nil {
+		return fmt.Errorf("license server is not working")
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case errors.Is(err, context.DeadlineExceeded),
+		strings.Contains(msg, "timeout"),
+		strings.Contains(msg, "deadline exceeded"):
+		return fmt.Errorf("license server is not working (timed out)")
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("license server request canceled")
+	default:
+		var opErr *net.OpError
+		if errors.As(err, &opErr) ||
+			strings.Contains(msg, "connection refused") ||
+			strings.Contains(msg, "no such host") ||
+			strings.Contains(msg, "network is unreachable") ||
+			strings.Contains(msg, "connectex") {
+			return fmt.Errorf("license server is not working")
+		}
+		return fmt.Errorf("license server is not working: %w", err)
+	}
 }
 
 // panelOrderStore is set by NewRouter so site L7 pushes can install sites/<id>.dlic

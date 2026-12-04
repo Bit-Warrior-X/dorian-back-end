@@ -97,6 +97,7 @@ func attackConsoleHandler(
 	l4Stats store.L4AttackStatsStore,
 	l7Attacks store.L7AttackStore,
 	hostSamples store.HostMetricsSampleStore,
+	trafficStats store.ServerTrafficStatsStore,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -143,6 +144,15 @@ func attackConsoleHandler(
 			start, end = attackL7Window(period, l7Incident, now)
 			// Timeline buckets only — do not pad with 1-minute panel stats.
 			drops = downsampleDropSeries(loadL7DropSeries(l7Incident), attackConsoleDropLimit)
+			// Edge sometimes reports totals without top_ips (unique_ips=0). Fall back
+			// to panel ip_request_stats for the attack window so Top clients is usable.
+			if enrichL7TopIPsFromTraffic(r.Context(), trafficStats, serverID, period, l7Incident) && l7Attacks != nil && l7Incident != nil {
+				// Persist so dashboard attack-list ipCount stays in sync.
+				if _, err := l7Attacks.Upsert(r.Context(), serverID, "attack_update", *l7Incident); err != nil {
+					// Non-fatal: console still serves the enriched snapshot.
+					_ = err
+				}
+			}
 		}
 		if n := len(period.Events); n > attackConsoleEventLimit {
 			period.Events = append([]store.SecurityEvent(nil), period.Events[n-attackConsoleEventLimit:]...)
@@ -175,9 +185,11 @@ func attackConsoleHandler(
 			response.Attack.Title = title
 		}
 		if l7Incident != nil {
-			if period.IPCount == 0 && l7Incident.UniqueIPs > 0 {
+			if l7Incident.UniqueIPs > 0 {
 				response.SourceCount = l7Incident.UniqueIPs
 				response.Attack.IPCount = l7Incident.UniqueIPs
+				period.IPCount = l7Incident.UniqueIPs
+				response.Attack = period
 			}
 			if len(response.AttackTypes) == 0 && len(l7Incident.VectorList) > 0 {
 				types := make([]attackTypeCount, 0, len(l7Incident.VectorList))
@@ -669,16 +681,116 @@ func attackLiveWindow(period store.SecurityEventPeriod) (time.Time, time.Time) {
 	return start, end
 }
 
+// enrichL7TopIPsFromTraffic fills incident.top_ips from ip_request_stats when the
+// edge sampler left the list empty (common on very short floods).
+func enrichL7TopIPsFromTraffic(
+	ctx context.Context,
+	traffic store.ServerTrafficStatsStore,
+	serverID int64,
+	period store.SecurityEventPeriod,
+	incident *store.L7AttackIncident,
+) bool {
+	if traffic == nil || incident == nil || serverID <= 0 {
+		return false
+	}
+	if len(incident.TopIPs) > 0 {
+		return false
+	}
+	start, end := attackL7Window(period, incident, time.Now().UTC())
+	// Prefer the unpadded incident window when clocks are known.
+	if incident.StartedAt > 0 {
+		start = time.Unix(incident.StartedAt, 0).UTC().Add(-1 * time.Minute)
+	}
+	if incident.EndedAt != nil && *incident.EndedAt > 0 {
+		end = time.Unix(*incident.EndedAt, 0).UTC().Add(1 * time.Minute)
+	}
+	if !start.Before(end) {
+		return false
+	}
+	rows, err := traffic.ListTopIPs(ctx, start, end, store.TrafficScope{ServerID: serverID}, 50)
+	if err != nil || len(rows) == 0 {
+		return false
+	}
+	passedTotal := 0
+	if incident.Totals != nil {
+		passedTotal = intFromMapAny(incident.Totals, "passed")
+	}
+	treatBlocked := passedTotal == 0 || incident.BlockedRatio >= 0.8
+	tops := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		ip := strings.TrimSpace(row.IP)
+		if ip == "" || row.Requests <= 0 {
+			continue
+		}
+		entry := map[string]any{
+			"ip":       ip,
+			"requests": row.Requests,
+			"passed":   int64(0),
+			"blocked":  int64(0),
+		}
+		if treatBlocked {
+			entry["blocked"] = row.Requests
+		} else {
+			entry["passed"] = row.Requests
+		}
+		tops = append(tops, entry)
+	}
+	if len(tops) == 0 {
+		return false
+	}
+	incident.TopIPs = tops
+	if incident.UniqueIPs < len(tops) {
+		incident.UniqueIPs = len(tops)
+	}
+	if treatBlocked && incident.BlockedIPs < len(tops) {
+		incident.BlockedIPs = len(tops)
+	}
+	return true
+}
+
+func intFromMapAny(m map[string]any, key string) int {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return int(v)
+	case float32:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	default:
+		return 0
+	}
+}
+
 // applyL7IncidentTimes prefers the edge incident clocks (attack.started_at /
 // ended_at) over security-event report arrival times on the period.
 func applyL7IncidentTimes(period *store.SecurityEventPeriod, incident *store.L7AttackIncident) {
-	if period == nil || incident == nil || incident.StartedAt <= 0 {
+	if period == nil || incident == nil {
+		return
+	}
+	normalizeL7IncidentClocks(incident)
+	if incident.StartedAt <= 0 {
 		return
 	}
 	period.StartedAt = time.Unix(incident.StartedAt, 0).UTC().Format(time.RFC3339)
 	if incident.EndedAt != nil && *incident.EndedAt > 0 {
 		period.EndedAt = time.Unix(*incident.EndedAt, 0).UTC().Format(time.RFC3339)
 	}
+}
+
+func normalizeL7IncidentClocks(incident *store.L7AttackIncident) {
+	store.NormalizeL7IncidentClocks(incident)
+}
+
+func l7TimelineBounds(timeline []map[string]any) (first, last int64) {
+	return store.L7TimelineBounds(timeline)
 }
 
 // attackL7Window frames the console around the incident clocks. A short pad
@@ -722,6 +834,7 @@ func loadLiveL7Incident(
 	var stored *store.L7AttackIncident
 	if rec, err := l7Attacks.Get(ctx, reqID); err == nil {
 		inc := rec.Incident
+		normalizeL7IncidentClocks(&inc)
 		stored = &inc
 	}
 
@@ -742,12 +855,14 @@ func loadLiveL7Incident(
 	if err != nil {
 		return stored
 	}
+	normalizeL7IncidentClocks(&live)
 	data := "attack_update"
 	if strings.EqualFold(strings.TrimSpace(live.Status), "ended") {
 		data = "attack_stop"
 	}
 	if rec, upsertErr := l7Attacks.Upsert(ctx, serverID, data, live); upsertErr == nil {
 		inc := rec.Incident
+		normalizeL7IncidentClocks(&inc)
 		return &inc
 	}
 	return &live
@@ -982,16 +1097,7 @@ func multiVectorTitle(types []attackTypeCount) string {
 		seen[label] = struct{}{}
 		labels = append(labels, label)
 	}
-	switch len(labels) {
-	case 0:
-		return ""
-	case 1:
-		return labels[0] + " flood"
-	case 2:
-		return labels[0] + " + " + labels[1] + " flood"
-	default:
-		return strings.Join(labels[:len(labels)-1], ", ") + " + " + labels[len(labels)-1] + " flood"
-	}
+	return store.AttackTitleFromLabels(labels)
 }
 
 func toPeriodVectors(types []attackTypeCount) []store.PeriodVector {

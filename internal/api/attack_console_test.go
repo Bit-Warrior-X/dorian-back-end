@@ -1,6 +1,53 @@
 package api
 
-import "testing"
+import (
+	"testing"
+
+	"vue-project-backend/internal/store"
+)
+
+func TestNormalizeL7IncidentClocksRepairsCollapsedEnd(t *testing.T) {
+	start := int64(1796033067)
+	end := start
+	incident := &store.L7AttackIncident{
+		StartedAt: start,
+		EndedAt:   &end,
+		UpdatedAt: start + 71,
+		Duration:  1,
+		Timeline: []map[string]any{
+			{"t": float64(start - 7), "requests": float64(305)},
+			{"t": float64(start + 3), "requests": float64(0)},
+			{"t": float64(start + 63), "requests": float64(0)},
+		},
+	}
+	normalizeL7IncidentClocks(incident)
+	// Prefer the later of updated_at and last timeline bucket end.
+	wantEnd := start + 73 // timeline last (start+63) + 10s bucket
+	if incident.EndedAt == nil || *incident.EndedAt != wantEnd {
+		t.Fatalf("ended=%v want %d", incident.EndedAt, wantEnd)
+	}
+	if incident.Duration != 73 {
+		t.Fatalf("duration=%d want 73", incident.Duration)
+	}
+}
+
+func TestNormalizeL7IncidentClocksKeepsValidWindow(t *testing.T) {
+	start := int64(1000)
+	end := int64(1094)
+	incident := &store.L7AttackIncident{
+		StartedAt: start,
+		EndedAt:   &end,
+		UpdatedAt: 1100,
+		Duration:  94,
+	}
+	normalizeL7IncidentClocks(incident)
+	if *incident.EndedAt != 1094 {
+		t.Fatalf("ended=%d want 1094", *incident.EndedAt)
+	}
+	if incident.Duration != 94 {
+		t.Fatalf("duration=%d want 94", incident.Duration)
+	}
+}
 
 func TestDownsampleDropSeriesKeepsEnds(t *testing.T) {
 	drops := make([]attackDropPoint, 1000)

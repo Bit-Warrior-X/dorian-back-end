@@ -30,6 +30,8 @@ type UpstreamServerStore interface {
 	Update(ctx context.Context, siteID, upstreamID int64, server UpstreamServerInput) (UpstreamServer, error)
 	Delete(ctx context.Context, siteID, upstreamID int64) error
 	DeleteBatch(ctx context.Context, siteID int64, upstreamIDs []int64) error
+	// SoleRoutePorts lists saved listen ports (e.g. "HTTP :80") whose only origins are among upstreamIDs.
+	SoleRoutePorts(ctx context.Context, siteID int64, upstreamIDs []int64) ([]string, error)
 }
 
 type upstreamServerStore struct {
@@ -182,6 +184,46 @@ func (store *upstreamServerStore) Delete(ctx context.Context, siteID, upstreamID
 		siteID,
 	)
 	return err
+}
+
+func (store *upstreamServerStore) SoleRoutePorts(ctx context.Context, siteID int64, upstreamIDs []int64) ([]string, error) {
+	ids := uniqueInt64(upstreamIDs)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, siteID)
+	for _, id := range ids {
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT p.scheme, p.port
+		FROM site_origin_routes r
+		JOIN site_origin_route_ports p ON p.route_id = r.id
+		JOIN site_origin_route_upstreams u ON u.route_id = r.id
+		WHERE r.site_id = ?
+		GROUP BY r.id, p.scheme, p.port
+		HAVING SUM(u.upstream_server_id NOT IN (`+strings.Join(placeholders, ",")+`)) = 0
+		ORDER BY p.scheme, p.port`, args...)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "doesn't exist") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var scheme string
+		var port int
+		if err := rows.Scan(&scheme, &port); err != nil {
+			return nil, err
+		}
+		out = append(out, scheme+" :"+strconv.Itoa(port))
+	}
+	return out, rows.Err()
 }
 
 func (store *upstreamServerStore) DeleteBatch(ctx context.Context, siteID int64, upstreamIDs []int64) error {
