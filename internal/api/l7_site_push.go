@@ -986,7 +986,10 @@ func callL7UpdateSite(
 	return report, nil
 }
 
-// applySiteEdgeSync keeps only edges that synced successfully and clears
+// applySiteEdgeSync keeps edges that synced successfully, plus failed edges listed
+// in retain (edges that were already serving the site before this operation, so a
+// transient push failure must not remove them from production). Failed edges not
+// in retain were newly added and are deselected. It clears
 // listening-port bindings for failed edges.
 func applySiteEdgeSync(
 	ctx context.Context,
@@ -994,13 +997,22 @@ func applySiteEdgeSync(
 	siteListeningPorts store.SiteListeningPortStore,
 	siteID int64,
 	report edgeSyncReport,
+	retain []int64,
 ) (store.Site, error) {
-	succeededIDs := make([]int64, 0, len(report.Succeeded))
+	retainSet := make(map[int64]struct{}, len(retain))
+	for _, id := range retain {
+		retainSet[id] = struct{}{}
+	}
+	succeededIDs := make([]int64, 0, len(report.Succeeded)+len(report.Failed))
 	for _, item := range report.Succeeded {
 		succeededIDs = append(succeededIDs, item.ServerID)
 	}
 	failedIDs := make([]int64, 0, len(report.Failed))
 	for _, item := range report.Failed {
+		if _, ok := retainSet[item.ServerID]; ok {
+			succeededIDs = append(succeededIDs, item.ServerID)
+			continue
+		}
 		failedIDs = append(failedIDs, item.ServerID)
 	}
 

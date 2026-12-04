@@ -378,12 +378,18 @@ func (svc *orderService) installSiteLicenseAndPushL7(ctx context.Context, siteID
 	if warns := installSiteLicenseOnAssignedEdges(ctx, svc.servers, svc.sites, siteID, kind, store.LicenseStatusActive, periodEnd); len(warns) > 0 {
 		parts = append(parts, strings.Join(warns, "; "))
 	}
+	var retain []int64
+	if current, err := svc.sites.Get(ctx, siteID); err == nil {
+		// The order placed the site on these edges; keep them assigned on a push
+		// failure so a retry can sync instead of leaving a paid site without an edge.
+		retain = current.ServerIDs
+	}
 	report, err := callL7UpdateSite(ctx, svc.servers, svc.sites, siteID, svc.l7Deps)
 	if err != nil {
 		parts = append(parts, "edge sync failed: "+formatL7StatusForOperator(err))
 		return strings.Join(parts, "; ")
 	}
-	if _, err := applySiteEdgeSync(ctx, svc.sites, svc.siteListeningPorts, siteID, report); err != nil {
+	if _, err := applySiteEdgeSync(ctx, svc.sites, svc.siteListeningPorts, siteID, report, retain); err != nil {
 		parts = append(parts, "edge sync failed: "+err.Error())
 		return strings.Join(parts, "; ")
 	}

@@ -644,11 +644,16 @@ func registerRoutes(
 	}
 	if certIssuer != nil {
 		certIssuer.SetAfterIssue(func(ctx context.Context, siteID int64) error {
+			current, err := sites.Get(ctx, siteID)
+			if err != nil {
+				return err
+			}
 			report, err := callL7UpdateSite(ctx, servers, sites, siteID, l7Deps)
 			if err != nil {
 				return err
 			}
-			_, err = applySiteEdgeSync(ctx, sites, siteListeningPorts, siteID, report)
+			// Background renewal: never drop an edge because it was briefly unreachable.
+			_, err = applySiteEdgeSync(ctx, sites, siteListeningPorts, siteID, report, current.ServerIDs)
 			return err
 		})
 	}
@@ -7263,7 +7268,7 @@ func sitesHandler(
 				writeError(w, http.StatusBadGateway, err.Error())
 				return
 			}
-			finalSite, err := applySiteEdgeSync(r.Context(), sites, siteListeningPorts, updated.ID, report)
+			finalSite, err := applySiteEdgeSync(r.Context(), sites, siteListeningPorts, updated.ID, report, nil)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
