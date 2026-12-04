@@ -128,22 +128,14 @@ func errorsAsL7(err error, target **l7StatusError) bool {
 	if err == nil || target == nil {
 		return false
 	}
-	if e, ok := err.(*l7StatusError); ok {
-		*target = e
-		return true
-	}
-	return false
+	return errors.As(err, target)
 }
 
 func errorsAsEdgeLicense(err error, target **edgeLicenseHTTPError) bool {
 	if err == nil || target == nil {
 		return false
 	}
-	if e, ok := err.(*edgeLicenseHTTPError); ok {
-		*target = e
-		return true
-	}
-	return false
+	return errors.As(err, target)
 }
 
 // edgeLicenseAPIUnsupported is true when the edge agent has no /API/license/*
@@ -480,7 +472,8 @@ func mintSiteEntitlement(ctx context.Context, server store.ServerView, siteID in
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	setLicenseServerAuth(req, panelLicenseServerAPIKey)
+	resp, err := licenseServerClient.Do(req)
 	if err != nil {
 		return "", licenseServerUnavailableError(err)
 	}
@@ -534,6 +527,23 @@ var panelOrderStore store.OrderStore
 
 // panelDeployLicenseBaseURL is set by NewRouter for mint_site_entitlement.
 var panelDeployLicenseBaseURL string
+
+// panelLicenseServerAPIKey is set by NewRouter (LICENSE_SERVER_API_KEY).
+var panelLicenseServerAPIKey string
+
+// licenseServerClient bounds quick license-server calls (mint_site_entitlement);
+// deploys use their own, longer DeployLicenseTimeoutSeconds client.
+var licenseServerClient = &http.Client{Timeout: 30 * time.Second}
+
+// licenseServerAPIKeyHeader authenticates the panel to deploy_license.
+const licenseServerAPIKeyHeader = "X-Dorian-Api-Key"
+
+// setLicenseServerAuth adds the license-server API key when one is configured.
+func setLicenseServerAuth(req *http.Request, apiKey string) {
+	if key := strings.TrimSpace(apiKey); key != "" {
+		req.Header.Set(licenseServerAPIKeyHeader, key)
+	}
+}
 
 func lookupInstallableSiteLicense(ctx context.Context, siteID int64) (store.License, bool) {
 	if panelOrderStore == nil || siteID <= 0 {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,10 @@ func (g guardOrders) LicenseFor(_ context.Context, scope string, id int64) (stor
 	if license, ok := g.licenses[scope+":"+strconv.FormatInt(id, 10)]; ok {
 		return license, nil
 	}
-	return store.License{}, context.Canceled
+	if id == 666 {
+		return store.License{}, errors.New("db down")
+	}
+	return store.License{}, store.ErrNotFound
 }
 
 type guardSites struct {
@@ -82,6 +86,9 @@ func TestLicenseGuardLayers(t *testing.T) {
 		{"restart angelos anywhere", http.MethodPost, "/servers/1/service-control", `{"service":"angelos","action":"start"}`, 0},
 		{"expired edge locked", http.MethodPut, "/servers/5/l4/options", "{}", http.StatusLocked},
 		{"delete expired edge", http.MethodDelete, "/servers/5", "", 0},
+		{"edge without license row", http.MethodPut, "/servers/42/l4/options", "{}", 0},
+		{"license lookup fails closed", http.MethodPut, "/servers/666/l4/options", "{}", http.StatusServiceUnavailable},
+		{"site license lookup fails closed", http.MethodPut, "/sites/666", "{}", http.StatusServiceUnavailable},
 	}
 	for _, tc := range cases {
 		code, _ := g.decide(guardRequest(tc.method, tc.path, tc.body))

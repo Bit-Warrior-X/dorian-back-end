@@ -439,13 +439,13 @@ func (store *serverStore) Update(ctx context.Context, serverID int64, input Serv
 		sshPassword = sql.NullString{}
 	}
 
-	// Blank fields keep the stored value: the edit form does not send license or
-	// version data, and the API never returns the SSH password to clients.
+	// Blank fields keep the stored value (partial update): the edit form does not
+	// send license or version data, and the API never returns the SSH password.
 	_, err = store.db.ExecContext(ctx, `
 		UPDATE servers
-		SET name = ?, ip = ?, status = COALESCE(?, status), license_type = COALESCE(?, license_type),
+		SET name = COALESCE(?, name), ip = COALESCE(?, ip), status = COALESCE(?, status), license_type = COALESCE(?, license_type),
 			license_file = COALESCE(?, license_file), version = COALESCE(?, version),
-			ssh_user = ?, ssh_password = `+passwordExpr+`,
+			ssh_user = COALESCE(?, ssh_user), ssh_password = `+passwordExpr+`,
 			ssh_private_key = `+keyExpr+`, ssh_key_passphrase = `+passphraseExpr+`, ssh_port = ?
 		WHERE id = ?`,
 		nullableServerString(input.Name),

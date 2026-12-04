@@ -131,6 +131,12 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 		edge.Error = ""
 		edge.SSHPassword, edge.SSHPrivateKey, edge.SSHKeyPassphrase = "", "", ""
 		if _, err := svc.saveServerLicense(ctx, order, view.ID, kind, periodEnd); err != nil {
+			// Keep the new ServerID so a retry licenses this edge instead of
+			// deploying a duplicate.
+			edge.Error = err.Error()
+			if saveErr := svc.orders.Save(ctx, order); saveErr != nil {
+				log.Printf("[api] order %d: save edge #%d after license error: %v", order.ID, view.ID, saveErr)
+			}
 			return err
 		}
 		if err := svc.orders.Save(ctx, order); err != nil {

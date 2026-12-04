@@ -3,6 +3,7 @@
     "https://panel.dorian.center",
     "http://panel.dorian.center"
   ],
+  "licenseServerApiKey": "",
   "acme": {
     "email": "ssl@dorian.center",
     "dnsProvider": "cloudflare",

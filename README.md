@@ -97,6 +97,7 @@ Settings can be provided via environment variables or `config.json` (gitignored)
 | `AGENT_TIMEOUT_SECONDS` | `3` | Agent request timeout |
 | `DEPLOY_LICENSE_BASE_URL` | `http://127.0.0.1:9090` | License deployment service URL |
 | `DEPLOY_LICENSE_TIMEOUT_SECONDS` | `900` | Deploy operation timeout |
+| `LICENSE_SERVER_API_KEY` | _(empty)_ | Sent as `X-Dorian-Api-Key` on every license-server request (config.json: `licenseServerApiKey`) |
 
 ### Metrics collection
 

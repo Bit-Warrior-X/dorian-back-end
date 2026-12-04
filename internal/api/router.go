@@ -111,6 +111,7 @@ func NewRouter(
 	viewerOwnedSiteIDs = orders.OwnedSiteIDs
 	panelOrderStore = orders
 	panelDeployLicenseBaseURL = strings.TrimSpace(cfg.DeployLicenseBaseURL)
+	panelLicenseServerAPIKey = strings.TrimSpace(cfg.LicenseServerAPIKey)
 
 	auditResolver := &auditResolver{users: users, servers: servers, sites: sites, wafRules: wafRules, tokens: apiTokens}
 
@@ -119,6 +120,7 @@ func NewRouter(
 	handler = withAuditLogging(auditLogs, auditResolver, handler)
 	handler = withViewerScope(users, handler)
 	handler = withAuth(cfg, apiTokens, sessions, panelSettings, handler)
+	handler = withPublicBodyLimit(handler)
 	handler = withCORS(cfg, handler)
 	handler = withRequestLogging(handler)
 

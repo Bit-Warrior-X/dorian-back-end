@@ -30,6 +30,9 @@ type Config struct {
 	AgentTimeoutSeconds         int
 	DeployLicenseBaseURL        string
 	DeployLicenseTimeoutSeconds int
+	// LicenseServerAPIKey, when set, is sent as X-Dorian-Api-Key on every
+	// request to the deploy_license server.
+	LicenseServerAPIKey         string
 	MetricsPort                 string
 	MetricsBucketPath           string
 	MetricsIspBucketPath        string
@@ -197,6 +200,9 @@ func Load() Config {
 	}
 	if deployURL := strings.TrimSpace(os.Getenv("DEPLOY_LICENSE_BASE_URL")); deployURL != "" {
 		cfg.DeployLicenseBaseURL = deployURL
+	}
+	if key := strings.TrimSpace(os.Getenv("LICENSE_SERVER_API_KEY")); key != "" {
+		cfg.LicenseServerAPIKey = key
 	}
 	if timeoutRaw := strings.TrimSpace(os.Getenv("DEPLOY_LICENSE_TIMEOUT_SECONDS")); timeoutRaw != "" {
 		if parsed, err := strconv.Atoi(timeoutRaw); err == nil && parsed > 0 {
@@ -443,6 +449,7 @@ type fileConfig struct {
 	AgentTimeoutSeconds         *int     `json:"agentTimeoutSeconds"`
 	DeployLicenseBaseURL        *string  `json:"deployLicenseBaseURL"`
 	DeployLicenseTimeoutSeconds *int     `json:"deployLicenseTimeoutSeconds"`
+	LicenseServerAPIKey         *string  `json:"licenseServerApiKey"`
 	MetricsPort                 *string  `json:"metricsPort"`
 	MetricsBucketPath           *string  `json:"metricsBucketPath"`
 	MetricsIspBucketPath        *string  `json:"metricsIspBucketPath"`
@@ -547,6 +554,9 @@ func applyFileConfig(cfg *Config, fileCfg fileConfig) {
 	}
 	if fileCfg.DeployLicenseTimeoutSeconds != nil && *fileCfg.DeployLicenseTimeoutSeconds > 0 {
 		cfg.DeployLicenseTimeoutSeconds = *fileCfg.DeployLicenseTimeoutSeconds
+	}
+	if fileCfg.LicenseServerAPIKey != nil && strings.TrimSpace(*fileCfg.LicenseServerAPIKey) != "" {
+		cfg.LicenseServerAPIKey = strings.TrimSpace(*fileCfg.LicenseServerAPIKey)
 	}
 	if fileCfg.MetricsPort != nil && strings.TrimSpace(*fileCfg.MetricsPort) != "" {
 		cfg.MetricsPort = strings.TrimSpace(*fileCfg.MetricsPort)
