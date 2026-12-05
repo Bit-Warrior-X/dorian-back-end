@@ -21,6 +21,8 @@ type Config struct {
 	DBName                      string
 	DSN                         string
 	RedisAddr                   string
+	// Host is the API listen address (API_HOST); empty = all interfaces.
+	Host                        string
 	RedisPassword               string
 	AgentScheme                 string
 	AgentPort                   string
@@ -157,6 +159,9 @@ func Load() Config {
 
 	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
 		cfg.Port = port
+	}
+	if host := strings.TrimSpace(os.Getenv("API_HOST")); host != "" {
+		cfg.Host = host
 	}
 	if dbUser := strings.TrimSpace(os.Getenv("DB_USER")); dbUser != "" {
 		cfg.DBUser = dbUser

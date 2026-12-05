@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -214,7 +215,7 @@ func main() {
 	certIssuer.Start(ctx)
 
 	server := &http.Server{
-		Addr:    ":" + cfg.Port,
+		Addr:    net.JoinHostPort(cfg.Host, cfg.Port),
 		Handler: handler,
 		// Do not set ReadTimeout/WriteTimeout globally: they break long-lived
 		// WebSocket streams (access log tail). Per-request limits use ReadHeaderTimeout.
