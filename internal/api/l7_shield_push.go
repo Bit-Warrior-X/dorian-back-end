@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"vue-project-backend/internal/store"
@@ -12,8 +11,8 @@ import (
 
 // l7ShieldPayload is pushed to Angelos POST /API/L7/l7_update_shield
 // and nested under l7_update_site as "shield".
-// Angelos authenticates this route with body `token` (edge servers.token),
-// not only HMAC headers used by older L7 endpoints.
+// Older Angelos authenticates this route with body `token` (edge servers.token);
+// edges advertising hmac-v1 get the signature only (see edge_auth.go).
 type l7ShieldPayload struct {
 	Token       string                       `json:"token,omitempty"`
 	SiteID      int64                        `json:"site_id"`
@@ -132,7 +131,7 @@ func callL7UpdateShield(
 	}
 	return postL7ToSiteEdgeServers(ctx, servers, sites, siteID, "/API/L7/l7_update_shield", func(edgeID int64, server store.ServerView) ([]byte, error) {
 		out := payload
-		out.Token = strings.TrimSpace(server.Token)
+		out.Token = legacyEdgeToken(server.Token)
 		return json.Marshal(out)
 	})
 }

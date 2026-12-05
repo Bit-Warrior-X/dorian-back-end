@@ -25,7 +25,7 @@ const (
 )
 
 type edgeLicenseDeployRequest struct {
-	Token                 string            `json:"token"`
+	Token                 string            `json:"token,omitempty"`
 	Format                string            `json:"format,omitempty"`
 	Edge                  string            `json:"edge,omitempty"`
 	Components            map[string]string `json:"components,omitempty"`
@@ -48,7 +48,7 @@ type edgeLicenseDeployResponse struct {
 }
 
 type edgeSiteLicenseInstallRequest struct {
-	Token   string `json:"token"`
+	Token   string `json:"token,omitempty"`
 	SiteID  int64  `json:"site_id"`
 	Format  string `json:"format,omitempty"`
 	License string `json:"license"` // signed dorian.v2 site token (or legacy JSON during migration)
@@ -86,6 +86,9 @@ func (e *edgeLicenseHTTPError) Error() string {
 
 func summarizeEdgeLicenseStatus(status int, body string) string {
 	trimmed := strings.TrimSpace(body)
+	if msg, ok := edgeAuthErrorMessage(status, trimmed); ok { // 401
+		return msg
+	}
 	switch status {
 	case http.StatusLocked: // 423
 		return "license config locked on edge (expired/frozen); renew before changing config"
@@ -119,6 +122,9 @@ func formatL7StatusForOperator(err error) string {
 	}
 	var edgeErr *edgeLicenseHTTPError
 	if errorsAsEdgeLicense(err, &edgeErr) {
+		if msg, ok := edgeAuthErrorMessage(edgeErr.Status, edgeErr.Body); ok {
+			return msg
+		}
 		return edgeErr.Error()
 	}
 	return err.Error()
@@ -169,7 +175,7 @@ func deployEdgeLicenseRequest(ctx context.Context, server store.ServerView, payl
 	if strings.TrimSpace(server.IP) == "" || strings.TrimSpace(server.Token) == "" {
 		return edgeLicenseDeployResponse{}, fmt.Errorf("server missing ip or token")
 	}
-	payload.Token = strings.TrimSpace(server.Token)
+	payload.Token = legacyEdgeToken(server.Token)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return edgeLicenseDeployResponse{}, err
@@ -280,7 +286,6 @@ func postClassicEdgeSiteLicense(
 	machineID string,
 ) error {
 	classic := map[string]any{
-		"token":   strings.TrimSpace(server.Token),
 		"site_id": siteID,
 		"license": map[string]any{
 			"site_id":      siteID,
@@ -289,6 +294,9 @@ func postClassicEdgeSiteLicense(
 			"expires_at":   expiresAt.UTC().Format(time.RFC3339),
 			"machine_id":   strings.TrimSpace(machineID),
 		},
+	}
+	if token := legacyEdgeToken(server.Token); token != "" {
+		classic["token"] = token
 	}
 	body, err := json.Marshal(classic)
 	if err != nil {
@@ -327,7 +335,7 @@ func edgeRequiresSignedSiteLicense(err error) bool {
 }
 
 func postEdgeSiteLicense(ctx context.Context, server store.ServerView, payload edgeSiteLicenseInstallRequest) error {
-	payload.Token = strings.TrimSpace(server.Token)
+	payload.Token = legacyEdgeToken(server.Token)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -360,7 +368,11 @@ func deleteEdgeSiteLicense(ctx context.Context, server store.ServerView, siteID 
 		return fmt.Errorf("server missing ip or token")
 	}
 	path := edgeLicenseSitesPath + "/" + strconv.FormatInt(siteID, 10)
-	body, err := json.Marshal(map[string]string{"token": strings.TrimSpace(server.Token)})
+	deleteBody := map[string]string{}
+	if token := legacyEdgeToken(server.Token); token != "" {
+		deleteBody["token"] = token
+	}
+	body, err := json.Marshal(deleteBody)
 	if err != nil {
 		return err
 	}

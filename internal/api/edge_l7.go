@@ -99,13 +99,19 @@ func fetchEdgeL7Attack(ctx context.Context, server store.ServerView, reqID strin
 	}
 	query := url.Values{}
 	query.Set("id", reqID)
-	query.Set("token", server.Token)
+	legacyToken := legacyEdgeToken(server.Token)
+	if legacyToken != "" {
+		query.Set("token", legacyToken)
+	}
 	endpoint := l7EdgeURL(server.IP, "/API/L7/l7_attack") + "?" + query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return store.L7AttackIncident{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(server.Token))
+	signEdgeRequest(req, server.Token, nil, time.Now())
+	if legacyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+legacyToken)
+	}
 	req.Header.Set("Accept", "application/json")
 
 	client := &http.Client{Timeout: 4 * time.Second}

@@ -23,6 +23,7 @@ type edgeMetricsReportPayload struct {
 	DaysOverdue     *flexibleInt64           `json:"days_overdue"`
 	AllowsL4        *bool                    `json:"allows_l4"`
 	AllowsL7        *bool                    `json:"allows_l7"`
+	AuthCaps        []string                 `json:"auth_caps"`
 	ItemCount       flexibleInt64            `json:"item_count"`
 	Source          string                   `json:"source"`
 	Endpoint        string                   `json:"endpoint"`
@@ -84,6 +85,8 @@ func reportEdgeMetricsHandler(servers store.ServerStore, dbConn *sql.DB) http.Ha
 			writeError(w, http.StatusInternalServerError, "failed to validate token")
 			return
 		}
+
+		recordEdgeAuthCaps(payload.Token, payload.AuthCaps)
 
 		items := payload.Items
 		if len(items) == 0 && (strings.TrimSpace(payload.Endpoint) != "" || len(payload.Payload) > 0) {

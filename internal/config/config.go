@@ -44,6 +44,10 @@ type Config struct {
 	MetricsSiteTrafficPath      string
 	MetricsDomainRequestPath    string
 	MetricsPollIntervalSeconds  int
+	// EdgeLegacyTokenAuth forces the legacy token-in-request auth on every
+	// panel → edge call, even for edges that advertise "hmac-v1". Rollback switch
+	// for EDGE_TOKEN_TRANSPORT_SPEC.md phase 2.
+	EdgeLegacyTokenAuth bool
 	// MetricsScrapeEnabled keeps the legacy Athens :9000 pull collector.
 	// Default false — Angelos pushes closed buckets to report_edge_metrics.
 	MetricsScrapeEnabled bool
@@ -244,6 +248,9 @@ func Load() Config {
 		if parsed, err := strconv.Atoi(pollRaw); err == nil && parsed > 0 {
 			cfg.MetricsPollIntervalSeconds = parsed
 		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("EDGE_LEGACY_TOKEN_AUTH")); raw != "" {
+		cfg.EdgeLegacyTokenAuth = parseEnvBool(raw, false)
 	}
 	if scrapeRaw := strings.TrimSpace(os.Getenv("METRICS_SCRAPE_ENABLED")); scrapeRaw != "" {
 		cfg.MetricsScrapeEnabled = parseEnvBool(scrapeRaw, false)

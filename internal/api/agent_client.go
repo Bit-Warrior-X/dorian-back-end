@@ -76,16 +76,16 @@ func NewAgentClient(cfg config.Config) *AgentClient {
 }
 
 type agentAuthPayload struct {
-	Token string `json:"token"`
+	Token string `json:"token,omitempty"`
 }
 
 type agentL4Payload struct {
-	Token string `json:"token"`
+	Token string `json:"token,omitempty"`
 	store.L4Config
 }
 
 type agentL4AddWhiteIPPayload struct {
-	Token string `json:"token"`
+	Token string `json:"token,omitempty"`
 	IP    string `json:"ip"`
 }
 
@@ -95,395 +95,130 @@ type L4Options struct {
 	AttachModesByInterface map[string][]string `json:"attachModesByInterface"`
 }
 
-func (client *AgentClient) PushL4(ctx context.Context, serverIP string, token string, payload store.L4Config) error {
+// Angelos L4 routes.
+const (
+	agentAddWhiteIPPath    = "/API/L4/add_white_ip"
+	agentRemoveWhiteIPPath = "/API/L4/remove_white_ip"
+	agentClearWhiteIPPath  = "/API/L4/remove_white_ip_all"
+	agentAddBlackIPPath    = "/API/L4/add_block_ip"
+	agentRemoveBlackIPPath = "/API/L4/remove_block_ip"
+	agentClearBlackIPPath  = "/API/L4/remove_block_ip_all"
+)
+
+// bodyToken is the token to embed in an L4 request body: the edge's own token
+// (falling back to AGENT_TOKEN) for legacy edges, and nothing for edges that
+// authenticate by signature only.
+func (client *AgentClient) bodyToken(edgeToken string) string {
+	edgeToken = strings.TrimSpace(edgeToken)
+	if edgeUsesHMACOnly(edgeToken) {
+		return ""
+	}
+	if edgeToken != "" {
+		return edgeToken
+	}
+	return strings.TrimSpace(client.token)
+}
+
+// post sends one L4 request. It is always signed with the edge token (older
+// Angelos ignores the headers); the AGENT_TOKEN bearer header is only sent to
+// legacy edges. A non-2xx answer becomes AgentResponseError.
+func (client *AgentClient) post(ctx context.Context, serverIP, edgeToken, path string, payload any) (*http.Response, error) {
 	serverIP = strings.TrimSpace(serverIP)
 	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
+		return nil, fmt.Errorf("server IP is empty")
 	}
-
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-
-	body, err := json.Marshal(agentL4Payload{
-		Token:    payloadToken,
-		L4Config: payload,
-	})
+	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
+		return nil, fmt.Errorf("encode payload: %w", err)
 	}
-
 	targetHost := serverIP
 	if client.port != "" {
 		targetHost = net.JoinHostPort(serverIP, client.port)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+client.l4Path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+path, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", err)
 	}
-
 	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
+	edgeToken = strings.TrimSpace(edgeToken)
+	signEdgeRequest(req, edgeToken, body, time.Now())
+	if client.token != "" && !edgeUsesHMACOnly(edgeToken) {
 		req.Header.Set("Authorization", "Bearer "+client.token)
 	}
 
 	resp, err := client.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
+		return nil, fmt.Errorf("agent request failed: %w", err)
 	}
-	defer resp.Body.Close()
-
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		defer resp.Body.Close()
 		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(limited)),
+		text := strings.TrimSpace(string(limited))
+		if msg, ok := edgeAuthErrorMessage(resp.StatusCode, text); ok {
+			text = msg
 		}
+		return nil, AgentResponseError{StatusCode: resp.StatusCode, Body: text}
 	}
+	return resp, nil
+}
 
+func (client *AgentClient) postNoContent(ctx context.Context, serverIP, edgeToken, path string, payload any) error {
+	resp, err := client.post(ctx, serverIP, edgeToken, path, payload)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
 	return nil
 }
 
+func (client *AgentClient) PushL4(ctx context.Context, serverIP string, token string, payload store.L4Config) error {
+	return client.postNoContent(ctx, serverIP, token, client.l4Path, agentL4Payload{
+		Token:    client.bodyToken(token),
+		L4Config: payload,
+	})
+}
+
 func (client *AgentClient) FetchL4Options(ctx context.Context, serverIP string, token string) (L4Options, error) {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return L4Options{}, fmt.Errorf("server IP is empty")
-	}
-
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-
-	body, err := json.Marshal(agentAuthPayload{Token: payloadToken})
+	resp, err := client.post(ctx, serverIP, token, client.optionsPath, agentAuthPayload{Token: client.bodyToken(token)})
 	if err != nil {
-		return L4Options{}, fmt.Errorf("encode payload: %w", err)
-	}
-
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+client.optionsPath, bytes.NewReader(body))
-	if err != nil {
-		return L4Options{}, fmt.Errorf("build request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return L4Options{}, fmt.Errorf("agent request failed: %w", err)
+		return L4Options{}, err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return L4Options{}, AgentResponseError{
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(limited)),
-		}
-	}
-
 	var options L4Options
 	if err := json.NewDecoder(resp.Body).Decode(&options); err != nil {
 		return L4Options{}, fmt.Errorf("decode response: %w", err)
 	}
-
 	return options, nil
 }
 
-func (client *AgentClient) AddL4WhitelistIP(ctx context.Context, serverIP string, token string, ip string) error {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
-	}
-
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-
+func (client *AgentClient) postIP(ctx context.Context, serverIP, token, path, ip string) error {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
 		return fmt.Errorf("ip is empty")
 	}
+	return client.postNoContent(ctx, serverIP, token, path, agentL4AddWhiteIPPayload{Token: client.bodyToken(token), IP: ip})
+}
 
-	body, err := json.Marshal(agentL4AddWhiteIPPayload{
-		Token: payloadToken,
-		IP:    ip,
-	})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
-	}
-
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-
-	// Hard-coded path for add_white_ip, follows existing agent L4 API convention.
-	const addWhiteIPPath = "/API/L4/add_white_ip"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+addWhiteIPPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(limited)),
-		}
-	}
-
-	return nil
+func (client *AgentClient) AddL4WhitelistIP(ctx context.Context, serverIP string, token string, ip string) error {
+	return client.postIP(ctx, serverIP, token, agentAddWhiteIPPath, ip)
 }
 
 func (client *AgentClient) AddL4BlacklistIP(ctx context.Context, serverIP string, token string, ip string) error {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
-	}
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-	ip = strings.TrimSpace(ip)
-	if ip == "" {
-		return fmt.Errorf("ip is empty")
-	}
-	body, err := json.Marshal(agentL4AddWhiteIPPayload{Token: payloadToken, IP: ip})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
-	}
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-	const addBlackIPPath = "/API/L4/add_block_ip"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+addBlackIPPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(limited))}
-	}
-	return nil
+	return client.postIP(ctx, serverIP, token, agentAddBlackIPPath, ip)
 }
 
 func (client *AgentClient) RemoveL4BlacklistIP(ctx context.Context, serverIP string, token string, ip string) error {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
-	}
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-	ip = strings.TrimSpace(ip)
-	if ip == "" {
-		return fmt.Errorf("ip is empty")
-	}
-	body, err := json.Marshal(agentL4AddWhiteIPPayload{Token: payloadToken, IP: ip})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
-	}
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-	const removeBlackIPPath = "/API/L4/remove_block_ip"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+removeBlackIPPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(limited))}
-	}
-	return nil
-}
-
-func (client *AgentClient) ClearL4Blacklist(ctx context.Context, serverIP string, token string) error {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
-	}
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-	body, err := json.Marshal(agentAuthPayload{Token: payloadToken})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
-	}
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-	const clearBlackIPPath = "/API/L4/remove_block_ip_all"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+clearBlackIPPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(limited))}
-	}
-	return nil
+	return client.postIP(ctx, serverIP, token, agentRemoveBlackIPPath, ip)
 }
 
 func (client *AgentClient) RemoveL4WhitelistIP(ctx context.Context, serverIP string, token string, ip string) error {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
-	}
+	return client.postIP(ctx, serverIP, token, agentRemoveWhiteIPPath, ip)
+}
 
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-
-	ip = strings.TrimSpace(ip)
-	if ip == "" {
-		return fmt.Errorf("ip is empty")
-	}
-
-	body, err := json.Marshal(agentL4AddWhiteIPPayload{
-		Token: payloadToken,
-		IP:    ip,
-	})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
-	}
-
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-
-	const removeWhiteIPPath = "/API/L4/remove_white_ip"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+removeWhiteIPPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(limited)),
-		}
-	}
-
-	return nil
+func (client *AgentClient) ClearL4Blacklist(ctx context.Context, serverIP string, token string) error {
+	return client.postNoContent(ctx, serverIP, token, agentClearBlackIPPath, agentAuthPayload{Token: client.bodyToken(token)})
 }
 
 func (client *AgentClient) ClearL4Whitelist(ctx context.Context, serverIP string, token string) error {
-	serverIP = strings.TrimSpace(serverIP)
-	if serverIP == "" {
-		return fmt.Errorf("server IP is empty")
-	}
-
-	payloadToken := strings.TrimSpace(token)
-	if payloadToken == "" {
-		payloadToken = strings.TrimSpace(client.token)
-	}
-
-	body, err := json.Marshal(agentAuthPayload{Token: payloadToken})
-	if err != nil {
-		return fmt.Errorf("encode payload: %w", err)
-	}
-
-	targetHost := serverIP
-	if client.port != "" {
-		targetHost = net.JoinHostPort(serverIP, client.port)
-	}
-
-	const clearWhiteIPPath = "/API/L4/remove_white_ip_all"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.scheme+"://"+targetHost+clearWhiteIPPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	if client.token != "" {
-		req.Header.Set("Authorization", "Bearer "+client.token)
-	}
-
-	resp, err := client.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("agent request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return AgentResponseError{
-			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(limited)),
-		}
-	}
-
-	return nil
+	return client.postNoContent(ctx, serverIP, token, agentClearWhiteIPPath, agentAuthPayload{Token: client.bodyToken(token)})
 }
