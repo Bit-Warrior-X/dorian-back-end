@@ -33,6 +33,9 @@ func TestPayloadToEntryRemainingNeverExceedsTTL(t *testing.T) {
 		TTL:       180,
 	}
 	entry := payloadToEntry(1, p)
+	if entry.Layer != BlockLayerL7 {
+		t.Fatalf("layer=%q, want %q (Athens entries default to l7)", entry.Layer, BlockLayerL7)
+	}
 	if entry.RemainingSeconds > 180 {
 		t.Fatalf("remainingSeconds=%d exceeds TTL", entry.RemainingSeconds)
 	}

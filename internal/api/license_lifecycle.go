@@ -232,21 +232,34 @@ func (g licenseGuard) decide(r *http.Request) (int, string) {
 		if id <= 0 || r.Method == http.MethodDelete && len(segs) == 2 {
 			return 0, ""
 		}
-		license, err := g.orders.LicenseFor(ctx, store.LicenseScopeServer, id)
+		layers, err := loadEdgeLayers(ctx, g.orders, id)
 		if err != nil {
 			return licenseLookupFailure(err)
 		}
-		if blocked, message := licenseLocked(license); blocked {
-			return http.StatusLocked, message
-		}
-		if len(segs) < 3 {
+		if !layers.any() {
+			// Edges an Admin created outside orders have no license rows.
 			return 0, ""
 		}
-		switch layer := serverWriteLayer(r, segs[2]); {
-		case layer == "l4" && !licenseHasL4(license.Kind):
-			return http.StatusPaymentRequired, msgNoL4
-		case layer == "l7" && !licenseHasL7(license.Kind):
+		layer := ""
+		if len(segs) >= 3 {
+			layer = serverWriteLayer(r, segs[2])
+		}
+		if layer == "" {
+			// Edge-wide writes stay open while any layer is still licensed.
+			if blocked, message := layers.lockedMessage(); blocked {
+				return http.StatusLocked, message
+			}
+			return 0, ""
+		}
+		license := layers.get(layer)
+		if license == nil {
+			if layer == store.LicenseLayerL4 {
+				return http.StatusPaymentRequired, msgNoL4
+			}
 			return http.StatusPaymentRequired, msgNoL7
+		}
+		if blocked, message := licenseLocked(*license); blocked {
+			return http.StatusLocked, message
 		}
 	case "sites":
 		if len(segs) == 1 {
@@ -288,17 +301,18 @@ func licenseLookupFailure(err error) (int, string) {
 func serverWriteLayer(r *http.Request, resource string) string {
 	switch {
 	case strings.HasPrefix(resource, "l4"):
-		return "l4"
-	case resource == "l7-guard":
-		return "l7"
+		return store.LicenseLayerL4
+	case resource == "l7-guard", resource == "listening-ports":
+		// Listening ports are the HTTP/HTTPS ports Athens serves sites on.
+		return store.LicenseLayerL7
 	case resource == "service-control":
 		var body serverServiceControlRequest
 		if raw, ok := peekBody(r); ok && json.Unmarshal(raw, &body) == nil {
 			switch strings.ToLower(strings.TrimSpace(body.Service)) {
 			case "sparta":
-				return "l4"
+				return store.LicenseLayerL4
 			case "athens":
-				return "l7"
+				return store.LicenseLayerL7
 			}
 		}
 	}
@@ -342,8 +356,8 @@ func (g licenseGuard) checkSiteUpdate(r *http.Request, siteID int64, license sto
 		return http.StatusPaymentRequired, "This site is served by Dorian platform edges and cannot be moved. Order it as an own-edge site to host it yourself."
 	}
 	for _, id := range added {
-		edge, err := g.orders.LicenseFor(r.Context(), store.LicenseScopeServer, id)
-		if err != nil || edge.UserID != license.UserID || !licenseHasL7(edge.Kind) {
+		edge, err := g.orders.EdgeLicense(r.Context(), id, store.LicenseLayerL7)
+		if err != nil || edge.UserID != license.UserID {
 			return http.StatusPaymentRequired, fmt.Sprintf("Edge #%d is not one of your L7 edges, so the site cannot be placed on it.", id)
 		}
 		if blocked, message := licenseLocked(edge); blocked {
@@ -353,12 +367,23 @@ func (g licenseGuard) checkSiteUpdate(r *http.Request, siteID int64, license sto
 	return 0, ""
 }
 
-func licenseHasL4(kind string) bool {
-	return kind == store.LicenseKindL4 || kind == store.LicenseKindUnified
+// edgeServesL7 reports whether Athens may host sites on an edge. It applies to
+// Admin actions too, unlike the license guard. The edge's license rows decide
+// when it has any (an L7 row in any status: an ended license locks changes but
+// does not stop traffic); edges an Admin created outside orders have no rows,
+// so their deployed license type decides (only an L4-only edge is excluded).
+func edgeServesL7(ctx context.Context, server store.ServerView) bool {
+	if panelOrderStore != nil {
+		if layers, err := loadEdgeLayers(ctx, panelOrderStore, server.ID); err == nil && layers.any() {
+			return layers.l7 != nil
+		}
+	}
+	return !strings.EqualFold(strings.TrimSpace(server.License), store.LicenseKindL4)
 }
 
-func licenseHasL7(kind string) bool {
-	return kind == store.LicenseKindL7 || kind == store.LicenseKindUnified
+// errEdgeNoL7 is returned when an L7 push targets an edge that has no L7 license.
+func errEdgeNoL7(server store.ServerView) error {
+	return fmt.Errorf("edge %s has no L7 license, so it cannot host sites", edgeLabel(server.Name, server.ID))
 }
 
 // peekBody reads the request body and puts it back for the next handler.

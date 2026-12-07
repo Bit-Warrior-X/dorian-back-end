@@ -67,11 +67,18 @@ func normalizeSystemdState(raw string) string {
 	return strings.ToLower(state)
 }
 
+// RuntimeNotInstalled is the status of a component whose systemd unit does not
+// exist on the edge (e.g. Sparta on an L7-only edge), as opposed to "stopped".
+const RuntimeNotInstalled = "not_installed"
+
 // mapSystemdToRuntime maps systemd ActiveState tokens to dashboard runtime status.
 // Only a stably active unit counts as running; activating/deactivating means the
 // unit is transitioning (including crash-loop auto-restart) and is not healthy.
+// "not-found" is the unit's LoadState when systemd has no such unit.
 func mapSystemdToRuntime(state string) string {
 	switch normalizeSystemdState(state) {
+	case "not-found":
+		return RuntimeNotInstalled
 	case "active", "reloading":
 		return "running"
 	case "failed", "inactive", "dead", "activating", "deactivating":
@@ -179,6 +186,11 @@ func probeUnit(client *ssh.Client, unit string) unitProbeResult {
 	// Remaining fields: SubState|Result|ExecMainStatus|NRestarts|journal
 	script := fmt.Sprintf(
 		`unit=%q
+load=$(systemctl show --property=LoadState --value -- "$unit" 2>/dev/null || true)
+if [ "$load" = "not-found" ]; then
+  printf 'not-found\n||||\n'
+  exit 0
+fi
 active=$(systemctl is-active -- "$unit" 2>/dev/null || true)
 if [ "$active" = "active" ] || [ "$active" = "reloading" ]; then
   printf '%%s\n||||\n' "$active"
@@ -239,7 +251,9 @@ printf '%%s\n%%s|%%s|%%s|%%s|%%s\n' "$active" "$sub_state" "$result" "$exec_main
 
 	runtime := mapSystemdToRuntime(active)
 	reason := ""
-	if runtime != "running" {
+	if runtime == RuntimeNotInstalled {
+		reason = unit + " is not installed on this edge"
+	} else if runtime != "running" {
 		reason = reasonFromUnitDetails(active, subState, result, execMain, nRestarts, journal)
 	}
 	return unitProbeResult{

@@ -32,7 +32,7 @@ func TestPriceOrderSiteOwnWithL4(t *testing.T) {
 		Edges: []store.OrderEdge{{Name: "a", IP: "1.1.1.1", L4: true}},
 		Sites: []store.OrderSite{{Domain: "a.com", Origin: "2.2.2.2:80"}, {Domain: "b.com", Origin: "2.2.2.2:80"}, {Domain: "c.com", Origin: "2.2.2.2:80"}},
 	})
-	priceOrder(&order, testCatalog, nil, nil, time.Now())
+	priceOrder(&order, testCatalog, nil, nil, nil, time.Now())
 	if itemQty(order.Items, store.CatalogEdgeL7) != 1 || itemQty(order.Items, store.CatalogL4Addon) != 1 ||
 		itemQty(order.Items, store.CatalogSiteOwn) != 3 || itemQty(order.Items, store.CatalogSetupFee) != 1 {
 		t.Fatalf("unexpected items: %+v", order.Items)
@@ -50,7 +50,7 @@ func TestPriceOrderExistingEdgeSkipsSetupFee(t *testing.T) {
 			{Name: "reg", IP: "1.1.1.2", ServerID: 42},
 		},
 	})
-	priceOrder(&order, testCatalog, nil, nil, time.Now())
+	priceOrder(&order, testCatalog, nil, nil, nil, time.Now())
 	if itemQty(order.Items, store.CatalogEdgeL4) != 2 || itemQty(order.Items, store.CatalogSetupFee) != 1 {
 		t.Fatalf("unexpected items: %+v", order.Items)
 	}
@@ -84,7 +84,7 @@ func TestPriceOrderPurposes(t *testing.T) {
 			Edges: []store.OrderEdge{edge, {Name: "b", IP: "1.1.1.2"}},
 			Sites: []store.OrderSite{site},
 		})
-		priceOrder(&order, testCatalog, nil, nil, time.Now())
+		priceOrder(&order, testCatalog, nil, nil, nil, time.Now())
 		for code, qty := range tc.want {
 			if got := itemQty(order.Items, code); got != qty {
 				t.Errorf("%s: %s qty = %d, want %d", tc.purpose, code, got, qty)
@@ -101,17 +101,54 @@ func TestPriceOrderAddonProrated(t *testing.T) {
 		Sites:     []store.OrderSite{{Domain: "a.com", Origin: "x", Placement: "platform"}},
 		CoTermEnd: &end,
 	})
-	priceOrder(&order, testCatalog, nil, nil, now)
+	priceOrder(&order, testCatalog, nil, nil, nil, now)
 	if len(order.Items) != 1 || order.Items[0].UnitPrice >= 192 || order.Items[0].UnitPrice < 90 {
 		t.Fatalf("expected prorated platform site, got %+v", order.Items)
 	}
 }
 
 func TestPriceRenewal(t *testing.T) {
-	order := store.Order{Kind: store.OrderKindRenewal, Purpose: store.OrderPurposeRenewal, Period: periodYear}
-	priceOrder(&order, testCatalog, []store.License{{Kind: store.LicenseKindUnified}, {Kind: store.LicenseKindSitePlatform}}, nil, time.Now())
-	if order.Total != 2400+948+192 {
-		t.Fatalf("renewal total = %v (%+v)", order.Total, order.Items)
+	edgeL4 := store.License{Scope: store.LicenseScopeServer, TargetID: 4, Layer: store.LicenseLayerL4, Kind: store.LicenseKindL4}
+	edgeL7 := store.License{Scope: store.LicenseScopeServer, TargetID: 4, Layer: store.LicenseLayerL7, Kind: store.LicenseKindL7}
+	loneL4 := store.License{Scope: store.LicenseScopeServer, TargetID: 5, Layer: store.LicenseLayerL4, Kind: store.LicenseKindL4}
+	site := store.License{Scope: store.LicenseScopeSite, TargetID: 9, Kind: store.LicenseKindSitePlatform}
+	l7Edges := map[int64]bool{4: true}
+	cases := []struct {
+		name     string
+		renewals []store.License
+		want     float64
+	}{
+		// Both layers of one edge cost what a Unified edge cost before the split.
+		{"both layers + site", []store.License{edgeL4, edgeL7, site}, 2400 + 948 + 192},
+		// The L4 layer of an L7 edge keeps the add-on price when renewed alone.
+		{"L4 of an L7 edge alone", []store.License{edgeL4}, 948},
+		{"lone L4 edge", []store.License{loneL4}, 240},
+	}
+	for _, tc := range cases {
+		order := store.Order{Kind: store.OrderKindRenewal, Purpose: store.OrderPurposeRenewal, Period: periodYear}
+		priceOrder(&order, testCatalog, tc.renewals, nil, l7Edges, time.Now())
+		if order.Total != tc.want {
+			t.Errorf("%s: total = %v, want %v (%+v)", tc.name, order.Total, tc.want, order.Items)
+		}
+	}
+}
+
+func TestOwnershipFromLicenses(t *testing.T) {
+	active := func(id int64, layer string) store.License {
+		return store.License{Scope: store.LicenseScopeServer, TargetID: id, Layer: layer, Kind: layerKind(layer), Status: store.LicenseStatusActive}
+	}
+	expiredL4 := active(3, store.LicenseLayerL4)
+	expiredL4.Status = store.LicenseStatusExpired
+	own := ownershipFromLicenses([]store.License{
+		active(1, store.LicenseLayerL7),                                  // L7 only: hosts sites, can add L4
+		active(2, store.LicenseLayerL7), active(2, store.LicenseLayerL4), // both: hosts sites, no add-on
+		active(3, store.LicenseLayerL7), expiredL4, // L4 lapsed: can add L4 again
+		active(4, store.LicenseLayerL4), // L4 only: neither
+	})
+	for id, want := range map[int64][2]bool{1: {true, true}, 2: {true, false}, 3: {true, true}, 4: {false, false}} {
+		if got := [2]bool{own.l7ServerIDs[id], own.upgradeable[id]}; got != want {
+			t.Errorf("edge %d: (hosts sites, L4 add-on) = %v, want %v", id, got, want)
+		}
 	}
 }
 
@@ -121,7 +158,7 @@ func TestPriceOrderSkipsCoveredExistingEdges(t *testing.T) {
 		Edges: []store.OrderEdge{{Name: "e", IP: "1.1.1.1", ServerID: 9, L7: true}},
 		Sites: []store.OrderSite{{Domain: "a.com", Origin: "2.2.2.2", ServerIDs: []int64{9}}},
 	})
-	priceOrder(&order, testCatalog, nil, map[int64]bool{9: true}, time.Now())
+	priceOrder(&order, testCatalog, nil, map[int64]bool{9: true}, nil, time.Now())
 	if got := itemQty(order.Items, store.CatalogEdgeL7); got != 0 {
 		t.Fatalf("covered edge should not be billed, got EDGE_L7=%d items=%+v", got, order.Items)
 	}

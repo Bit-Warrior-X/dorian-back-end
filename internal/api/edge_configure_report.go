@@ -24,8 +24,11 @@ type edgeConfigureReportPayload struct {
 	TemporaryBlacklistCount int                    `json:"temporaryblacklist_count"`
 	Whitelist               []edgeL4WhitelistEntry `json:"whitelist"`
 	Blocklist               []edgeL4BlocklistEntry `json:"blocklist"`
-	L4                      edgeL4ConfigureSection `json:"l4"`
-	L7                      edgeL7ConfigureSection `json:"l7"`
+	// L4 and L7 are nil when the edge leaves the section out (for example an
+	// edge without that layer). An absent section leaves the panel's data for
+	// that layer untouched; a present but empty one clears it.
+	L4 *edgeL4ConfigureSection `json:"l4"`
+	L7 *edgeL7ConfigureSection `json:"l7"`
 	ShieldFeeds             *edgeShieldFeedsReport `json:"shield_feeds"`
 }
 
@@ -185,10 +188,25 @@ func reportEdgeConfigureHandler(
 			ServerID:   server.ID,
 			ReportedAt: payload.ReportedAt.Int64(),
 		}
-		firewallConfig := flexibleStringMap(payload.L4.FirewallConfig)
+		// Sectioned reports (any l4 or l7 key) carry L4 only in "l4": current
+		// Angelos still sends empty top-level whitelist/blocklist even when it
+		// omits l4 on an edge without L4, so those must not count as L4 data.
+		// Only an old report with neither section uses the top-level lists.
+		sectioned := payload.L4 != nil || payload.L7 != nil
+		l4Reported := payload.L4 != nil || (!sectioned && (payload.Whitelist != nil || payload.Blocklist != nil))
+		l7Reported := payload.L7 != nil
+		l4Section := payload.L4
+		if l4Section == nil {
+			l4Section = &edgeL4ConfigureSection{}
+		}
+		l7Section := payload.L7
+		if l7Section == nil {
+			l7Section = &edgeL7ConfigureSection{}
+		}
+		firewallConfig := flexibleStringMap(l4Section.FirewallConfig)
 
-		whitelistEntries := payload.L4.Whitelist
-		if len(whitelistEntries) == 0 {
+		whitelistEntries := l4Section.Whitelist
+		if len(whitelistEntries) == 0 && !sectioned {
 			whitelistEntries = payload.Whitelist
 		}
 		whitelistInputs := make([]store.L4WhitelistInput, 0, len(whitelistEntries))
@@ -202,7 +220,9 @@ func reportEdgeConfigureHandler(
 				Reason:    strings.TrimSpace(entry.Reason),
 			})
 		}
-		if err := l4Whitelist.ReplaceByServer(r.Context(), server.ID, whitelistInputs); err != nil {
+		if !l4Reported {
+			// Keep the panel's L4 allow list.
+		} else if err := l4Whitelist.ReplaceByServer(r.Context(), server.ID, whitelistInputs); err != nil {
 			log.Printf("[api] report_edge_configure serverID=%d whitelist sync failed: %v", server.ID, err)
 			writeError(w, http.StatusInternalServerError, "failed to sync L4 whitelist")
 			return
@@ -211,8 +231,8 @@ func reportEdgeConfigureHandler(
 
 		// The edge blocklist snapshot is the live XDP block table. It is shown on
 		// the temporary-block page. l4_blacklist stays the permanent list.
-		blocklistEntries := payload.L4.Blocklist
-		if len(blocklistEntries) == 0 {
+		blocklistEntries := l4Section.Blocklist
+		if len(blocklistEntries) == 0 && !sectioned {
 			blocklistEntries = payload.Blocklist
 		}
 		defaultTTL := configuredBlackIPDuration(firewallConfig)
@@ -247,14 +267,16 @@ func reportEdgeConfigureHandler(
 				Server:      server.Name,
 			})
 		}
-		if err := blacklist.ReplaceL4Temporary(r.Context(), server.ID, liveBlocks); err != nil {
+		if !l4Reported {
+			// Keep the live L4 blocks.
+		} else if err := blacklist.ReplaceL4Temporary(r.Context(), server.ID, liveBlocks); err != nil {
 			log.Printf("[api] report_edge_configure serverID=%d live block sync failed: %v", server.ID, err)
 			writeError(w, http.StatusInternalServerError, "failed to sync live blocks")
 			return
 		}
 		result.BlocklistSynced = len(liveBlocks)
 
-		if !hasFirewallConfigError(payload.L4.FirewallConfigError) && len(firewallConfig) > 0 {
+		if !hasFirewallConfigError(l4Section.FirewallConfigError) && len(firewallConfig) > 0 {
 			cfg, err := l4.GetByServerID(r.Context(), server.ID)
 			if err != nil {
 				if !store.IsNotFound(err) {
@@ -272,8 +294,8 @@ func reportEdgeConfigureHandler(
 			}
 		}
 
-		portInputs := make([]store.ListeningPortInput, 0, len(payload.L7.Edge.ListeningPorts))
-		for _, port := range payload.L7.Edge.ListeningPorts {
+		portInputs := make([]store.ListeningPortInput, 0, len(l7Section.Edge.ListeningPorts))
+		for _, port := range l7Section.Edge.ListeningPorts {
 			portNum := int(port.Port.Int64())
 			if portNum <= 0 {
 				continue
@@ -285,16 +307,20 @@ func reportEdgeConfigureHandler(
 				Status:      port.Status,
 			})
 		}
-		syncedPorts, err := listeningPorts.ReplaceByServer(r.Context(), server.ID, portInputs)
-		if err != nil {
+		var syncedPorts []store.ListeningPort
+		var portsErr error
+		if l7Reported {
+			syncedPorts, portsErr = listeningPorts.ReplaceByServer(r.Context(), server.ID, portInputs)
+		}
+		if err := portsErr; err != nil {
 			// Non-fatal: lists/L4 still sync; Angelos will retry ports next minute.
 			log.Printf("[api] report_edge_configure serverID=%d listening ports sync failed: %v", server.ID, err)
 			syncedPorts = nil
 		}
 		result.ListeningPorts = len(syncedPorts)
 
-		tempPayloads := make([]store.TemporaryBlacklistPayload, 0, len(payload.L7.Edge.TemporaryBlacklist))
-		for _, entry := range payload.L7.Edge.TemporaryBlacklist {
+		tempPayloads := make([]store.TemporaryBlacklistPayload, 0, len(l7Section.Edge.TemporaryBlacklist))
+		for _, entry := range l7Section.Edge.TemporaryBlacklist {
 			ip := strings.TrimSpace(entry.IP)
 			if ip == "" {
 				continue
@@ -321,15 +347,17 @@ func reportEdgeConfigureHandler(
 				Server:      server.Name,
 			})
 		}
-		if err := blacklist.ReplaceForServer(r.Context(), server.ID, tempPayloads); err != nil {
+		if !l7Reported {
+			// Keep the L7 temporary blocks.
+		} else if err := blacklist.ReplaceForServer(r.Context(), server.ID, tempPayloads); err != nil {
 			log.Printf("[api] report_edge_configure serverID=%d temporary blacklist sync failed: %v", server.ID, err)
 			writeError(w, http.StatusInternalServerError, "failed to sync temporary blacklist")
 			return
 		}
 		result.TemporaryBlacklist = len(tempPayloads)
 
-		if l7Guard != nil && payload.L7.Edge.L7Guard != nil {
-			raw, err := json.Marshal(payload.L7.Edge.L7Guard)
+		if l7Guard != nil && l7Section.Edge.L7Guard != nil {
+			raw, err := json.Marshal(l7Section.Edge.L7Guard)
 			if err != nil {
 				log.Printf("[api] report_edge_configure serverID=%d encode l7guard failed: %v", server.ID, err)
 			} else if settings, err := store.DecodeL7GuardSettings(raw); err != nil {
@@ -356,7 +384,7 @@ func reportEdgeConfigureHandler(
 			portIDByKey[key] = port.ID
 		}
 
-		for siteKey, siteCfg := range payload.L7.Sites {
+		for siteKey, siteCfg := range l7Section.Sites {
 			siteID, err := strconv.ParseInt(strings.TrimSpace(siteKey), 10, 64)
 			if err != nil || siteID == 0 {
 				continue

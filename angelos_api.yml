@@ -147,6 +147,17 @@ paths:
         - Temporary blacklist (Redis)
         - Known sites: compress, upstreams, selected listening ports
 
+        **Leave out the section of a layer the license does not allow.**
+        Angelos (`build_edge_configure_payload`) omits `l4` when the license
+        has no L4 and `l7` when it has no L7. An absent section leaves the
+        panel's data for that layer untouched. A section that is present but
+        empty (e.g. `"whitelist": []`) clears it, so never send an empty section
+        for a layer whose state could not be read.
+
+        The top-level `whitelist` / `blocklist` are legacy: Angelos still sends
+        them (empty when L4 is not allowed). The panel uses them only for a
+        report that has neither `l4` nor `l7`.
+
         SSL PEMs are **redacted by default** (`EDGE_CONFIG_REPORT_INCLUDE_SSL_PEMS=false`).
       operationId: reportEdgeConfigure
       requestBody:

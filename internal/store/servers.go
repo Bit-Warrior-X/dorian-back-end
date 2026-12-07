@@ -354,6 +354,9 @@ func (store *serverStore) Create(ctx context.Context, input ServerInput) (Server
 	if err != nil {
 		return Server{}, err
 	}
+	if err := store.ensureL4ConfigFor(ctx, id, licenseType); err != nil {
+		return Server{}, err
+	}
 
 	return Server{
 		ID:               id,
@@ -407,7 +410,31 @@ func (store *serverStore) UpdateDeploymentData(ctx context.Context, serverID int
 		expiredValue,
 		serverID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return store.ensureL4ConfigFor(ctx, serverID, licenseType)
+}
+
+// LicenseTypeIncludesL4 reports whether a deployed license_type runs Sparta.
+func LicenseTypeIncludesL4(licenseType string) bool {
+	switch strings.ToLower(strings.TrimSpace(licenseType)) {
+	case "l4", "unified", "trial":
+		return true
+	}
+	return false
+}
+
+// ensureL4ConfigFor gives an edge its L4 config row once its license includes
+// L4. Edges without L4 get none (the old insert trigger made one for every edge).
+func (store *serverStore) ensureL4ConfigFor(ctx context.Context, serverID int64, licenseType string) error {
+	if !LicenseTypeIncludesL4(licenseType) {
+		return nil
+	}
+	if _, err := EnsureL4Defense(ctx, store.db, serverID); err != nil {
+		return fmt.Errorf("create L4 config for edge %d: %w", serverID, err)
+	}
+	return nil
 }
 
 func (store *serverStore) Update(ctx context.Context, serverID int64, input ServerInput) error {
@@ -461,7 +488,10 @@ func (store *serverStore) Update(ctx context.Context, serverID int64, input Serv
 		nullableServerInt(input.SSHPort),
 		serverID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return store.ensureL4ConfigFor(ctx, serverID, licenseType)
 }
 
 func (store *serverStore) Delete(ctx context.Context, serverID int64) error {

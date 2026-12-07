@@ -70,13 +70,22 @@ type BlacklistEntry struct {
 	Server      string `json:"server"`
 	TTL         string `json:"ttl"`
 	TriggerRule string `json:"triggerRule"`
-	CreatedAt   string `json:"createdAt"`
-	ExpireAt    string `json:"expireAt"`
+	// Layer is the data plane that enforces the block: "l4" (Sparta XDP) or
+	// "l7" (Athens). Unblocking goes through that layer's edge API.
+	Layer     string `json:"layer"`
+	CreatedAt string `json:"createdAt"`
+	ExpireAt  string `json:"expireAt"`
 	// RemainingSeconds is computed on the API host so the panel countdown
 	// does not depend on the browser clock matching the edge/API clock.
 	RemainingSeconds int64  `json:"remainingSeconds"`
 	UpdatedAt        string `json:"updatedAt"`
 }
+
+// Temporary block layers (BlacklistEntry.Layer).
+const (
+	BlockLayerL4 = "l4"
+	BlockLayerL7 = "l7"
+)
 
 type BlacklistInput struct {
 	IPAddress   string
@@ -652,7 +661,9 @@ func (s *blacklistStore) ListL4Temporary(ctx context.Context, serverID int64) ([
 			if strings.TrimSpace(payload.TriggerRule) == "" {
 				payload.TriggerRule = "l4ddos"
 			}
-			entries = append(entries, payloadToEntry(id, payload))
+			entry := payloadToEntry(id, payload)
+			entry.Layer = BlockLayerL4
+			entries = append(entries, entry)
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID > entries[j].ID })
@@ -789,6 +800,7 @@ func payloadToEntry(id int64, p TemporaryBlacklistPayload) BlacklistEntry {
 		Server:           p.Server,
 		TTL:              ttlStr,
 		TriggerRule:      p.TriggerRule,
+		Layer:            BlockLayerL7,
 		CreatedAt:        createdAt,
 		ExpireAt:         expireAt,
 		RemainingSeconds: remainingSeconds,
