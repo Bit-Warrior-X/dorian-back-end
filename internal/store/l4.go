@@ -100,7 +100,14 @@ type L4Config struct {
 }
 
 type L4Store interface {
+	// EnsureSchema drops the old insert trigger that gave every new edge an L4
+	// config row; rows are now created only for edges that run L4.
+	EnsureSchema(ctx context.Context) error
+	// EnsureForServer gives an edge an L4 config row with the default settings
+	// if it has none yet.
+	EnsureForServer(ctx context.Context, serverID int64) error
 	GetByServerID(ctx context.Context, serverID int64) (L4Config, error)
+	// UpdateByServerID creates the edge's L4 config row first if it is missing.
 	UpdateByServerID(ctx context.Context, serverID int64, config L4Config) error
 }
 
@@ -120,8 +127,50 @@ func (store *l4Store) GetByServerID(ctx context.Context, serverID int64) (L4Conf
 	return store.getByID(ctx, l4ID)
 }
 
+func (store *l4Store) EnsureSchema(ctx context.Context) error {
+	_, err := store.db.ExecContext(ctx, `DROP TRIGGER IF EXISTS trg_create_l4_defense_on_server_insert`)
+	return err
+}
+
+func (store *l4Store) EnsureForServer(ctx context.Context, serverID int64) error {
+	_, err := EnsureL4Defense(ctx, store.db, serverID)
+	return err
+}
+
+// EnsureL4Defense returns an edge's l4_ddos_defense id, creating a row with the
+// column defaults (and linking it) when the edge has none.
+func EnsureL4Defense(ctx context.Context, db *sql.DB, serverID int64) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var l4ID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT l4_id FROM servers WHERE id = ? FOR UPDATE`, serverID).Scan(&l4ID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, errNotFound
+		}
+		return 0, err
+	}
+	if l4ID.Valid && l4ID.Int64 > 0 {
+		return l4ID.Int64, tx.Commit()
+	}
+	res, err := tx.ExecContext(ctx, `INSERT INTO l4_ddos_defense () VALUES ()`)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE servers SET l4_id = ? WHERE id = ?`, id, serverID); err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
 func (store *l4Store) UpdateByServerID(ctx context.Context, serverID int64, config L4Config) error {
-	l4ID, err := store.getL4ID(ctx, serverID)
+	l4ID, err := EnsureL4Defense(ctx, store.db, serverID)
 	if err != nil {
 		return err
 	}

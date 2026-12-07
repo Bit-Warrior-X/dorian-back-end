@@ -14,6 +14,7 @@ func TestMapSystemdToRuntime(t *testing.T) {
 		"failed":       "stopped",
 		"inactive":     "stopped",
 		"dead":         "stopped",
+		"not-found":    "not_installed",
 		"unknown":      "unknown",
 		"":             "unknown",
 	}

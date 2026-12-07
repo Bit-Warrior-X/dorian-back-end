@@ -34,11 +34,17 @@ const (
 	LicenseScopeServer = "server"
 	LicenseScopeSite   = "site"
 
+	// Edge licenses are one row per layer: kind L4 (layer l4) or L7 (layer l7).
+	// "Unified" is no longer a license kind; it survives only as the deploy
+	// license_type for an edge that holds both layers.
 	LicenseKindL4           = "L4"
 	LicenseKindL7           = "L7"
 	LicenseKindUnified      = "Unified"
 	LicenseKindSiteOwn      = "SITE_OWN"
 	LicenseKindSitePlatform = "SITE_PLATFORM"
+
+	LicenseLayerL4 = "l4"
+	LicenseLayerL7 = "l7"
 
 	LicenseStatusActive    = "active"
 	LicenseStatusPastDue   = "past_due"
@@ -162,13 +168,15 @@ type Order struct {
 }
 
 type License struct {
-	ID               int64     `json:"id"`
-	UserID           int64     `json:"userId"`
-	UserName         string    `json:"userName,omitempty"`
-	OrderID          *int64    `json:"orderId,omitempty"`
-	Scope            string    `json:"scope"`
-	TargetID         int64     `json:"targetId"`
-	TargetName       string    `json:"targetName"`
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"userId"`
+	UserName   string `json:"userName,omitempty"`
+	OrderID    *int64 `json:"orderId,omitempty"`
+	Scope      string `json:"scope"`
+	TargetID   int64  `json:"targetId"`
+	TargetName string `json:"targetName"`
+	// Layer is "l4" or "l7" for edge licenses and empty for site licenses.
+	Layer            string    `json:"layer,omitempty"`
 	Kind             string    `json:"kind"`
 	Period           string    `json:"period"`
 	Status           string    `json:"status"`
@@ -199,7 +207,11 @@ type OrderStore interface {
 
 	SaveLicense(ctx context.Context, license License) (License, error)
 	GetLicense(ctx context.Context, id int64) (License, error)
+	// LicenseFor returns a site's license. Edges hold one license per layer:
+	// use EdgeLicenses or EdgeLicense for them.
 	LicenseFor(ctx context.Context, scope string, targetID int64) (License, error)
+	EdgeLicenses(ctx context.Context, serverID int64) ([]License, error)
+	EdgeLicense(ctx context.Context, serverID int64, layer string) (License, error)
 	ListLicenses(ctx context.Context, userID int64) ([]License, error)
 	OwnedSiteIDs(ctx context.Context, userID int64) ([]int64, error)
 	AppendLicenseEvent(ctx context.Context, event LicenseEvent) error
@@ -296,6 +308,7 @@ func (s *orderStore) EnsureSchema(ctx context.Context) error {
 			order_id BIGINT(20) DEFAULT NULL,
 			scope VARCHAR(8) NOT NULL,
 			target_id BIGINT(20) NOT NULL,
+			layer VARCHAR(4) NOT NULL DEFAULT '',
 			kind VARCHAR(16) NOT NULL,
 			period VARCHAR(8) NOT NULL DEFAULT 'year',
 			status VARCHAR(16) NOT NULL DEFAULT 'active',
@@ -304,7 +317,7 @@ func (s *orderStore) EnsureSchema(ctx context.Context) error {
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 			PRIMARY KEY (id),
-			UNIQUE KEY uq_licenses_target (scope, target_id),
+			UNIQUE KEY uq_licenses_target_layer (scope, target_id, layer),
 			KEY idx_licenses_user (user_id),
 			KEY idx_licenses_period_end (status, current_period_end)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
@@ -330,7 +343,105 @@ func (s *orderStore) EnsureSchema(ctx context.Context) error {
 	if err := s.ensureLicenseEventsSchema(ctx); err != nil {
 		return err
 	}
+	if err := s.migrateLicenseLayers(ctx); err != nil {
+		return fmt.Errorf("split edge licenses by layer: %w", err)
+	}
 	return s.migrateLegacyLicenses(ctx)
+}
+
+// migrateLicenseLayers moves edge licenses from one row per edge (kind L4, L7 or
+// Unified) to one row per layer. A Unified row becomes its L7 row plus a new L4
+// row with the same owner, order, period, status and end date. Every step is
+// idempotent, so an interrupted run finishes on the next start.
+func (s *orderStore) migrateLicenseLayers(ctx context.Context) error {
+	steps := []string{
+		`ALTER TABLE licenses ADD COLUMN IF NOT EXISTS layer VARCHAR(4) NOT NULL DEFAULT '' AFTER target_id`,
+		`ALTER TABLE licenses DROP INDEX IF EXISTS uq_licenses_target`,
+		`UPDATE licenses SET layer = 'l4' WHERE scope = 'server' AND layer = '' AND kind = 'L4'`,
+		`UPDATE licenses SET layer = 'l7' WHERE scope = 'server' AND layer = '' AND kind = 'L7'`,
+	}
+	for _, stmt := range steps {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, target_id, renewal_order_id FROM licenses
+		WHERE scope = 'server' AND layer = '' AND kind = 'Unified'`)
+	if err != nil {
+		return err
+	}
+	type unified struct {
+		id, serverID int64
+		renewalOrder sql.NullInt64
+	}
+	var pending []unified
+	for rows.Next() {
+		var u unified
+		if err := rows.Scan(&u.id, &u.serverID, &u.renewalOrder); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, u)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, u := range pending {
+		var l4ID int64
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM licenses WHERE scope = 'server' AND target_id = ? AND layer = 'l4'`, u.serverID).Scan(&l4ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			res, err := s.db.ExecContext(ctx, `
+				INSERT INTO licenses (user_id, order_id, scope, target_id, layer, kind, period, status,
+				                      current_period_end, renewal_order_id, cancel_at_period_end, created_at)
+				SELECT user_id, order_id, scope, target_id, 'l4', 'L4', period, status,
+				       current_period_end, renewal_order_id, cancel_at_period_end, created_at
+				FROM licenses WHERE id = ?`, u.id)
+			if err != nil {
+				return err
+			}
+			if l4ID, err = res.LastInsertId(); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		// An open renewal order was priced for both layers (EDGE_L7 + L4_ADDON)
+		// but lists only the old row; add the L4 row so paying it renews both.
+		if u.renewalOrder.Valid {
+			if err := s.addRenewalLicense(ctx, u.renewalOrder.Int64, u.id, l4ID); err != nil {
+				return fmt.Errorf("renewal order %d: %w", u.renewalOrder.Int64, err)
+			}
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE licenses SET layer = 'l7', kind = 'L7' WHERE id = ?`, u.id); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS uq_licenses_target_layer ON licenses (scope, target_id, layer)`)
+	return err
+}
+
+// addRenewalLicense adds licenseID to a renewal order that already renews siblingID.
+func (s *orderStore) addRenewalLicense(ctx context.Context, orderID, siblingID, licenseID int64) error {
+	order, err := s.Get(ctx, orderID)
+	if errors.Is(err, errNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ids := order.Details.RenewLicenseIDs
+	hasSibling, hasLicense := false, false
+	for _, id := range ids {
+		hasSibling = hasSibling || id == siblingID
+		hasLicense = hasLicense || id == licenseID
+	}
+	if !hasSibling || hasLicense {
+		return nil
+	}
+	order.Details.RenewLicenseIDs = append(ids, licenseID)
+	return s.Save(ctx, order)
 }
 
 // migrateLegacyLicenses creates one license per existing edge and site the first time
@@ -345,10 +456,9 @@ func (s *orderStore) migrateLegacyLicenses(ctx context.Context) error {
 	}
 	now := time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT IGNORE INTO licenses (user_id, scope, target_id, kind, period, status, current_period_end)
+		INSERT IGNORE INTO licenses (user_id, scope, target_id, layer, kind, period, status, current_period_end)
 		SELECT COALESCE((SELECT MIN(su.user_id) FROM server_users su WHERE su.server_id = s.id), 0),
-		       'server', s.id,
-		       CASE s.license_type WHEN 'L4' THEN 'L4' WHEN 'L7' THEN 'L7' ELSE 'Unified' END,
+		       'server', s.id, layers.layer, UPPER(layers.layer),
 		       'year',
 		       CASE
 		         WHEN s.expired IS NULL OR s.expired >= ? THEN 'active'
@@ -356,7 +466,10 @@ func (s *orderStore) migrateLegacyLicenses(ctx context.Context) error {
 		         ELSE 'expired'
 		       END,
 		       COALESCE(s.expired, ?)
-		FROM servers s`,
+		FROM servers s
+		JOIN (SELECT 'l4' AS layer UNION ALL SELECT 'l7') layers
+		  ON (layers.layer = 'l4' AND COALESCE(s.license_type, '') <> 'L7')
+		  OR (layers.layer = 'l7' AND COALESCE(s.license_type, '') <> 'L4')`,
 		now, now.Add(-14*24*time.Hour), now.Add(365*24*time.Hour))
 	if err != nil {
 		return err
@@ -693,7 +806,7 @@ func (s *orderStore) AddPayment(ctx context.Context, orderID int64, payment Orde
 const licenseSelect = `
 	SELECT l.id, l.user_id, COALESCE(u.name, ''), l.order_id, l.scope, l.target_id,
 	       CASE l.scope WHEN 'server' THEN COALESCE(sv.name, sv.ip, '') ELSE COALESCE(st.domain, '') END,
-	       l.kind, l.period, l.status, l.current_period_end, l.renewal_order_id, l.cancel_at_period_end, l.created_at, l.updated_at
+	       l.layer, l.kind, l.period, l.status, l.current_period_end, l.renewal_order_id, l.cancel_at_period_end, l.created_at, l.updated_at
 	FROM licenses l
 	LEFT JOIN users u ON u.id = l.user_id
 	LEFT JOIN servers sv ON l.scope = 'server' AND sv.id = l.target_id
@@ -703,7 +816,7 @@ func scanLicense(row rowScanner) (License, error) {
 	var license License
 	var orderID, renewalID sql.NullInt64
 	if err := row.Scan(&license.ID, &license.UserID, &license.UserName, &orderID, &license.Scope, &license.TargetID,
-		&license.TargetName, &license.Kind, &license.Period, &license.Status, &license.CurrentPeriodEnd,
+		&license.TargetName, &license.Layer, &license.Kind, &license.Period, &license.Status, &license.CurrentPeriodEnd,
 		&renewalID, &license.CancelAtEnd, &license.CreatedAt, &license.UpdatedAt); err != nil {
 		return License{}, err
 	}
@@ -716,18 +829,41 @@ func scanLicense(row rowScanner) (License, error) {
 	return license, nil
 }
 
-// SaveLicense inserts or replaces the license of one edge or site.
+// LicenseLayerForKind is the edge layer an edge license kind covers ("" if none).
+func LicenseLayerForKind(kind string) string {
+	switch kind {
+	case LicenseKindL4:
+		return LicenseLayerL4
+	case LicenseKindL7:
+		return LicenseLayerL7
+	}
+	return ""
+}
+
+// SaveLicense inserts or replaces the license of one site or one edge layer.
 func (s *orderStore) SaveLicense(ctx context.Context, license License) (License, error) {
+	if license.Scope == LicenseScopeServer {
+		layer := LicenseLayerForKind(license.Kind)
+		if layer == "" || (license.Layer != "" && license.Layer != layer) {
+			return License{}, fmt.Errorf("edge license kind %q does not match layer %q", license.Kind, license.Layer)
+		}
+		license.Layer = layer
+	} else {
+		license.Layer = ""
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO licenses (user_id, order_id, scope, target_id, kind, period, status, current_period_end, renewal_order_id, cancel_at_period_end)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO licenses (user_id, order_id, scope, target_id, layer, kind, period, status, current_period_end, renewal_order_id, cancel_at_period_end)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), order_id = VALUES(order_id), kind = VALUES(kind),
 		       period = VALUES(period), status = VALUES(status), current_period_end = VALUES(current_period_end),
 		       renewal_order_id = VALUES(renewal_order_id), cancel_at_period_end = VALUES(cancel_at_period_end)`,
-		license.UserID, license.OrderID, license.Scope, license.TargetID, license.Kind, license.Period,
+		license.UserID, license.OrderID, license.Scope, license.TargetID, license.Layer, license.Kind, license.Period,
 		license.Status, license.CurrentPeriodEnd.UTC(), license.RenewalOrderID, license.CancelAtEnd)
 	if err != nil {
 		return License{}, err
+	}
+	if license.Scope == LicenseScopeServer {
+		return s.EdgeLicense(ctx, license.TargetID, license.Layer)
 	}
 	return s.LicenseFor(ctx, license.Scope, license.TargetID)
 }
@@ -741,7 +877,36 @@ func (s *orderStore) GetLicense(ctx context.Context, id int64) (License, error) 
 }
 
 func (s *orderStore) LicenseFor(ctx context.Context, scope string, targetID int64) (License, error) {
-	license, err := scanLicense(s.db.QueryRowContext(ctx, licenseSelect+` WHERE l.scope = ? AND l.target_id = ?`, scope, targetID))
+	if scope == LicenseScopeServer {
+		return License{}, fmt.Errorf("edge licenses are per layer: use EdgeLicenses or EdgeLicense")
+	}
+	license, err := scanLicense(s.db.QueryRowContext(ctx, licenseSelect+` WHERE l.scope = ? AND l.target_id = ? AND l.layer = ''`, scope, targetID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return License{}, errNotFound
+	}
+	return license, err
+}
+
+// EdgeLicenses returns an edge's layer licenses (L4 first), or none.
+func (s *orderStore) EdgeLicenses(ctx context.Context, serverID int64) ([]License, error) {
+	rows, err := s.db.QueryContext(ctx, licenseSelect+` WHERE l.scope = 'server' AND l.target_id = ? ORDER BY l.layer`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]License, 0, 2)
+	for rows.Next() {
+		license, err := scanLicense(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, license)
+	}
+	return out, rows.Err()
+}
+
+func (s *orderStore) EdgeLicense(ctx context.Context, serverID int64, layer string) (License, error) {
+	license, err := scanLicense(s.db.QueryRowContext(ctx, licenseSelect+` WHERE l.scope = 'server' AND l.target_id = ? AND l.layer = ?`, serverID, layer))
 	if errors.Is(err, sql.ErrNoRows) {
 		return License{}, errNotFound
 	}

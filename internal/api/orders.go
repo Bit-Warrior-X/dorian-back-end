@@ -293,13 +293,19 @@ func (svc *orderService) buildOrder(ctx context.Context, customerID int64, paylo
 		return order, nil, err
 	}
 	coveredEdges := make(map[int64]bool)
+	l7Edges := make(map[int64]bool)
 	for _, license := range licenses {
-		if license.Scope != store.LicenseScopeServer || !licenseStillCovers(license) {
+		if license.Scope != store.LicenseScopeServer {
 			continue
 		}
-		coveredEdges[license.TargetID] = true
+		if license.Layer == store.LicenseLayerL7 && license.Status != store.LicenseStatusCancelled {
+			l7Edges[license.TargetID] = true
+		}
+		if licenseStillCovers(license) {
+			coveredEdges[license.TargetID] = true
+		}
 	}
-	priceOrder(&order, catalog, renewals, coveredEdges, time.Now().UTC())
+	priceOrder(&order, catalog, renewals, coveredEdges, l7Edges, time.Now().UTC())
 	return order, licenses, nil
 }
 
@@ -349,18 +355,25 @@ func mergeOrderSecrets(next *store.OrderDetails, prev store.OrderDetails) {
 	}
 }
 
+// ownershipFromLicenses: edges with a current L7 license can host the customer's
+// sites; those without a current L4 license can also take the L4 add-on.
 func ownershipFromLicenses(licenses []store.License) orderOwnership {
 	own := orderOwnership{l7ServerIDs: map[int64]bool{}, upgradeable: map[int64]bool{}}
+	hasL4 := map[int64]bool{}
 	for _, license := range licenses {
-		if license.Scope != store.LicenseScopeServer || license.Status == store.LicenseStatusCancelled || license.Status == store.LicenseStatusExpired {
+		if license.Scope != store.LicenseScopeServer || !licenseStillCovers(license) {
 			continue
 		}
-		switch license.Kind {
-		case store.LicenseKindL7:
+		switch license.Layer {
+		case store.LicenseLayerL7:
 			own.l7ServerIDs[license.TargetID] = true
-			own.upgradeable[license.TargetID] = true
-		case store.LicenseKindUnified:
-			own.l7ServerIDs[license.TargetID] = true
+		case store.LicenseLayerL4:
+			hasL4[license.TargetID] = true
+		}
+	}
+	for id := range own.l7ServerIDs {
+		if !hasL4[id] {
+			own.upgradeable[id] = true
 		}
 	}
 	return own
@@ -575,20 +588,20 @@ func (svc *orderService) validateExistingTargets(ctx context.Context, order stor
 		if !userAssignedToServer(view, order.UserID) && len(view.ManagedUserIds) > 0 {
 			return fmt.Errorf("%s: %s is not assigned to this customer", label, firstNonEmpty(view.Name, fmt.Sprintf("edge #%d", edge.ServerID)))
 		}
-		license, err := svc.orders.LicenseFor(ctx, store.LicenseScopeServer, edge.ServerID)
-		if err == nil && licenseStillCovers(license) {
-			wanted := edgeLicenseKind(edge)
+		layers, err := loadEdgeLayers(ctx, svc.orders, edge.ServerID)
+		if err != nil {
+			return err
+		}
+		if layers.coversAny() {
 			// Edge-only orders must renew; site_own / edge_site / addon may list an
 			// already-licensed edge as the host without buying another edge license.
 			if order.Purpose == store.OrderPurposeEdge {
 				return fmt.Errorf("%s: %s already has an active license — renew it instead", label, firstNonEmpty(view.Name, fmt.Sprintf("edge #%d", edge.ServerID)))
 			}
-			if !edgeLicenseCovers(license.Kind, wanted) {
-				return fmt.Errorf("%s: %s is licensed as %s and cannot cover %s — renew or upgrade it first",
-					label, firstNonEmpty(view.Name, fmt.Sprintf("edge #%d", edge.ServerID)), license.Kind, wanted)
+			if !layers.coversOrderEdge(edge) {
+				return fmt.Errorf("%s: %s is licensed for %s and cannot cover %s — renew it or order the missing layer first",
+					label, firstNonEmpty(view.Name, fmt.Sprintf("edge #%d", edge.ServerID)), layers.coveredLabel(), layersLabel(edge.L4 || !edge.L7, edge.L7))
 			}
-		} else if err != nil && !store.IsNotFound(err) {
-			return err
 		}
 	}
 	for i, site := range order.Details.Sites {
@@ -627,18 +640,6 @@ func (svc *orderService) validateExistingTargets(ctx context.Context, order stor
 		}
 	}
 	return svc.validateNewEdgeIPsUnique(ctx, order)
-}
-
-// edgeLicenseCovers reports whether an existing edge license satisfies the kind
-// this order wants for that edge (Unified covers L4 and L7).
-func edgeLicenseCovers(have, want string) bool {
-	if have == want {
-		return true
-	}
-	if have == store.LicenseKindUnified {
-		return want == store.LicenseKindL4 || want == store.LicenseKindL7 || want == store.LicenseKindUnified
-	}
-	return false
 }
 
 // validateNewEdgeIPsUnique rejects new installs that reuse an IP already registered

@@ -48,22 +48,15 @@ func billingPeriodForDeploy(period string) string {
 	return "annual"
 }
 
-// edgeLicenseKind is the server license created for an order edge.
-func edgeLicenseKind(edge store.OrderEdge) string {
-	switch {
-	case edge.L7 && edge.L4:
-		return store.LicenseKindUnified
-	case edge.L7:
-		return store.LicenseKindL7
-	default:
-		return store.LicenseKindL4
-	}
-}
-
-// catalogCodesForLicense lists the price codes that renew one license.
-func catalogCodesForLicense(kind string) []string {
+// catalogCodesForLicense lists the price codes that renew one license. An L4
+// layer on an edge that also has L7 renews at the add-on price, so an edge with
+// both layers costs EDGE_L7 + L4_ADDON whether it renews as one order or two.
+func catalogCodesForLicense(kind string, edgeHasL7 bool) []string {
 	switch kind {
 	case store.LicenseKindL4:
+		if edgeHasL7 {
+			return []string{store.CatalogL4Addon}
+		}
 		return []string{store.CatalogEdgeL4}
 	case store.LicenseKindL7:
 		return []string{store.CatalogEdgeL7}
@@ -158,7 +151,9 @@ func prorateFactor(coTermEnd *time.Time, period string, now time.Time) float64 {
 // priceOrder rebuilds the order lines and total from its details. renewals holds the
 // licenses named in Details.RenewLicenseIDs. coveredEdgeIDs are existing edges that
 // already have an active license covering this order — they are not billed again.
-func priceOrder(order *store.Order, catalog []store.CatalogItem, renewals []store.License, coveredEdgeIDs map[int64]bool, now time.Time) {
+// l7EdgeIDs are the customer's edges that hold an L7 license (any status but
+// cancelled); they decide the renewal price of an L4 layer.
+func priceOrder(order *store.Order, catalog []store.CatalogItem, renewals []store.License, coveredEdgeIDs, l7EdgeIDs map[int64]bool, now time.Time) {
 	factor := 1.0
 	if order.Kind == store.OrderKindAddon {
 		factor = prorateFactor(order.Details.CoTermEnd, order.Period, now)
@@ -172,7 +167,7 @@ func priceOrder(order *store.Order, catalog []store.CatalogItem, renewals []stor
 		if edge.ServerID > 0 && coveredEdgeIDs[edge.ServerID] {
 			continue
 		}
-		switch edgeLicenseKind(edge) {
+		switch orderEdgeDeployType(edge) {
 		case store.LicenseKindUnified:
 			b.add(store.CatalogEdgeL7, 1)
 			b.add(store.CatalogL4Addon, 1)
@@ -191,7 +186,8 @@ func priceOrder(order *store.Order, catalog []store.CatalogItem, renewals []stor
 		}
 	}
 	for _, license := range renewals {
-		for _, code := range catalogCodesForLicense(license.Kind) {
+		edgeHasL7 := license.Scope == store.LicenseScopeServer && l7EdgeIDs[license.TargetID]
+		for _, code := range catalogCodesForLicense(license.Kind, edgeHasL7) {
 			b.add(code, 1)
 		}
 	}

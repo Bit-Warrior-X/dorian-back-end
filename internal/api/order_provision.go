@@ -56,13 +56,14 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 
 	for i := range order.Details.Edges {
 		edge := &order.Details.Edges[i]
-		kind := edgeLicenseKind(*edge)
+		wanted := orderEdgeLayers(*edge)
 		if edge.ServerID > 0 {
-			if lic, err := svc.orders.LicenseFor(ctx, store.LicenseScopeServer, edge.ServerID); err == nil &&
-				lic.OrderID != nil && *lic.OrderID == order.ID && lic.Status == store.LicenseStatusActive {
-				continue
-			} else if err != nil && !store.IsNotFound(err) {
+			layers, err := loadEdgeLayers(ctx, svc.orders, edge.ServerID)
+			if err != nil {
 				return err
+			}
+			if layersLicensedByOrder(layers, wanted, order.ID) {
+				continue
 			}
 			view, err := svc.servers.GetView(ctx, edge.ServerID)
 			if err != nil {
@@ -82,23 +83,26 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 			edge.Error = ""
 			// Already-licensed edges listed as site hosts (site_own / edge_site) are
 			// placement-only — do not reissue or extend their period.
-			if lic, err := svc.orders.LicenseFor(ctx, store.LicenseScopeServer, edge.ServerID); err == nil &&
-				licenseStillCovers(lic) && edgeLicenseCovers(lic.Kind, kind) {
+			if layers.coversOrderEdge(*edge) {
 				if err := svc.orders.Save(ctx, order); err != nil {
 					return err
 				}
 				continue
-			} else if err != nil && !store.IsNotFound(err) {
-				return err
 			}
+			// The file carries every layer the edge holds, until the latest end.
 			expireAt := periodEnd
-			if _, err := performServerLicenseReissue(ctx, svc.cfg, svc.servers, edge.ServerID, kind, billing, &expireAt); err != nil {
+			if end := layers.latestEnd(); end.After(expireAt) {
+				expireAt = end
+			}
+			if _, err := performServerLicenseReissue(ctx, svc.cfg, svc.servers, edge.ServerID, layers.deployType(wanted...), billing, &expireAt); err != nil {
 				edge.Error = err.Error()
 				_ = svc.orders.Save(ctx, order)
 				return fmt.Errorf("edge %s: license existing edge: %w", firstNonEmpty(edge.Name, view.Name), err)
 			}
-			if _, err := svc.saveServerLicense(ctx, order, edge.ServerID, kind, periodEnd); err != nil {
-				return err
+			for _, layer := range wanted {
+				if _, err := svc.saveEdgeLayerLicense(ctx, order, edge.ServerID, layer, order.Period, periodEnd); err != nil {
+					return err
+				}
 			}
 			if err := svc.orders.Save(ctx, order); err != nil {
 				return err
@@ -110,7 +114,7 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 		view, err := performServerCreate(ctx, svc.cfg, svc.servers, serverCreatePayload{
 			Name:             edge.Name,
 			IP:               edge.IP,
-			LicenseType:      kind,
+			LicenseType:      orderEdgeDeployType(*edge),
 			BillingPeriod:    billing,
 			VersionUUID:      edge.VersionUUID,
 			SSHUser:          edge.SSHUser,
@@ -130,14 +134,16 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 		edge.ServerID = view.ID
 		edge.Error = ""
 		edge.SSHPassword, edge.SSHPrivateKey, edge.SSHKeyPassphrase = "", "", ""
-		if _, err := svc.saveServerLicense(ctx, order, view.ID, kind, periodEnd); err != nil {
-			// Keep the new ServerID so a retry licenses this edge instead of
-			// deploying a duplicate.
-			edge.Error = err.Error()
-			if saveErr := svc.orders.Save(ctx, order); saveErr != nil {
-				log.Printf("[api] order %d: save edge #%d after license error: %v", order.ID, view.ID, saveErr)
+		for _, layer := range wanted {
+			if _, err := svc.saveEdgeLayerLicense(ctx, order, view.ID, layer, order.Period, periodEnd); err != nil {
+				// Keep the new ServerID so a retry licenses this edge instead of
+				// deploying a duplicate.
+				edge.Error = err.Error()
+				if saveErr := svc.orders.Save(ctx, order); saveErr != nil {
+					log.Printf("[api] order %d: save edge #%d after license error: %v", order.ID, view.ID, saveErr)
+				}
+				return err
 			}
-			return err
 		}
 		if err := svc.orders.Save(ctx, order); err != nil {
 			return err
@@ -148,22 +154,28 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 		if containsID(order.Details.UpgradesDone, serverID) {
 			continue
 		}
-		license, err := svc.orders.LicenseFor(ctx, store.LicenseScopeServer, serverID)
+		// The L4 add-on is its own L4 license, co-termed with the edge's L7
+		// license (same period and end) so the two renew together.
+		l7, err := svc.orders.EdgeLicense(ctx, serverID, store.LicenseLayerL7)
 		if err != nil {
 			return fmt.Errorf("L4 upgrade of edge #%d: %w", serverID, err)
 		}
-		expireAt := license.CurrentPeriodEnd
-		if expireAt.Before(time.Now()) {
-			expireAt = periodEnd
+		l4End := l7.CurrentPeriodEnd
+		if l4End.Before(time.Now()) {
+			l4End = periodEnd
+		}
+		expireAt := l4End
+		if layers, err := loadEdgeLayers(ctx, svc.orders, serverID); err == nil {
+			if end := layers.latestEnd(); end.After(expireAt) {
+				expireAt = end
+			}
 		}
 		if _, err := performServerLicenseReissue(ctx, svc.cfg, svc.servers, serverID, store.LicenseKindUnified, billing, &expireAt); err != nil {
 			return fmt.Errorf("L4 upgrade of edge #%d: %w", serverID, err)
 		}
-		license.Kind = store.LicenseKindUnified
-		if _, err := svc.orders.SaveLicense(ctx, license); err != nil {
+		if _, err := svc.saveEdgeLayerLicense(ctx, order, serverID, store.LicenseLayerL4, l7.Period, l4End); err != nil {
 			return err
 		}
-		_ = svc.orders.SetServerExpiry(ctx, serverID, license.CurrentPeriodEnd)
 		order.Details.UpgradesDone = append(order.Details.UpgradesDone, serverID)
 		if err := svc.orders.Save(ctx, order); err != nil {
 			return err
@@ -302,22 +314,44 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 	return nil
 }
 
-func (svc *orderService) saveServerLicense(ctx context.Context, order store.Order, serverID int64, kind string, periodEnd time.Time) (store.License, error) {
+// layersLicensedByOrder reports whether this order already licensed every wanted
+// layer of an edge (a retry skips it).
+func layersLicensedByOrder(layers edgeLayers, wanted []string, orderID int64) bool {
+	for _, layer := range wanted {
+		license := layers.get(layer)
+		if license == nil || license.OrderID == nil || *license.OrderID != orderID || license.Status != store.LicenseStatusActive {
+			return false
+		}
+	}
+	return true
+}
+
+// saveEdgeLayerLicense activates one layer license of an edge for an order.
+func (svc *orderService) saveEdgeLayerLicense(ctx context.Context, order store.Order, serverID int64, layer, period string, periodEnd time.Time) (store.License, error) {
 	prevStatus := ""
-	if prev, err := svc.orders.LicenseFor(ctx, store.LicenseScopeServer, serverID); err == nil {
+	if prev, err := svc.orders.EdgeLicense(ctx, serverID, layer); err == nil {
 		prevStatus = prev.Status
 	}
 	license, err := svc.orders.SaveLicense(ctx, store.License{
 		UserID: order.UserID, OrderID: &order.ID, Scope: store.LicenseScopeServer, TargetID: serverID,
-		Kind: kind, Period: order.Period, Status: store.LicenseStatusActive, CurrentPeriodEnd: periodEnd,
+		Layer: layer, Kind: layerKind(layer), Period: period, Status: store.LicenseStatusActive, CurrentPeriodEnd: periodEnd,
 		CancelAtEnd: false,
 	})
 	if err != nil {
 		return license, err
 	}
-	_ = svc.orders.SetServerExpiry(ctx, serverID, periodEnd)
+	svc.syncServerExpiry(ctx, serverID)
 	svc.recordSiteOrEdgeLicenseActivation(ctx, license, order, prevStatus)
 	return license, nil
+}
+
+// syncServerExpiry sets servers.expired to the edge's latest layer period end.
+func (svc *orderService) syncServerExpiry(ctx context.Context, serverID int64) {
+	layers, err := loadEdgeLayers(ctx, svc.orders, serverID)
+	if err != nil || !layers.any() {
+		return
+	}
+	_ = svc.orders.SetServerExpiry(ctx, serverID, layers.latestEnd())
 }
 
 func (svc *orderService) recordSiteOrEdgeLicenseActivation(ctx context.Context, license store.License, order store.Order, previousStatus string) {
@@ -427,7 +461,7 @@ func (svc *orderService) applyRenewal(ctx context.Context, order store.Order) (s
 			return order, err
 		}
 		if saved.Scope == store.LicenseScopeServer {
-			_ = svc.orders.SetServerExpiry(ctx, saved.TargetID, saved.CurrentPeriodEnd)
+			svc.syncServerExpiry(ctx, saved.TargetID)
 		}
 		reissue = append(reissue, saved)
 	}
@@ -481,15 +515,31 @@ func periodEndLabel(licenses []store.License) string {
 func (svc *orderService) reissueLicensesOnEdges(orderID int64, licenses []store.License) {
 	ctx := context.Background()
 	failures := make([]string, 0)
+	reissuedEdges := make(map[int64]bool)
 	for _, license := range licenses {
 		expireAt := license.CurrentPeriodEnd
 		switch license.Scope {
 		case store.LicenseScopeServer:
-			if _, err := performServerLicenseReissue(ctx, svc.cfg, svc.servers, license.TargetID, license.Kind, billingPeriodForDeploy(license.Period), &expireAt); err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", firstNonEmpty(license.TargetName, fmt.Sprintf("edge #%d", license.TargetID)), err))
+			// One file per edge covers both layers: reissue it once, with every
+			// layer the edge holds, until the latest layer end.
+			if reissuedEdges[license.TargetID] {
 				continue
 			}
-			_ = svc.orders.SetServerExpiry(ctx, license.TargetID, license.CurrentPeriodEnd)
+			reissuedEdges[license.TargetID] = true
+			name := firstNonEmpty(license.TargetName, fmt.Sprintf("edge #%d", license.TargetID))
+			layers, err := loadEdgeLayers(ctx, svc.orders, license.TargetID)
+			if err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+				continue
+			}
+			if end := layers.latestEnd(); end.After(expireAt) {
+				expireAt = end
+			}
+			if _, err := performServerLicenseReissue(ctx, svc.cfg, svc.servers, license.TargetID, layers.deployType(license.Layer), billingPeriodForDeploy(license.Period), &expireAt); err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+				continue
+			}
+			svc.syncServerExpiry(ctx, license.TargetID)
 		case store.LicenseScopeSite:
 			if warning := svc.installSiteLicenseAndPushL7(ctx, license.TargetID, license.Kind, expireAt); warning != "" {
 				failures = append(failures, fmt.Sprintf("%s: %s", firstNonEmpty(license.TargetName, fmt.Sprintf("site #%d", license.TargetID)), warning))

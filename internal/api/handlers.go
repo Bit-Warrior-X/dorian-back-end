@@ -5185,6 +5185,11 @@ func callL7UpdateTemporaryBlacklist(ctx context.Context, servers store.ServerSto
 	if err != nil {
 		return fmt.Errorf("load server view: %w", err)
 	}
+	if !edgeServesL7(ctx, server) {
+		// No Athens on an L4-only edge: its temporary blocks are Sparta's, which
+		// the caller clears through the L4 agent routes.
+		return nil
+	}
 
 	payloads, err := blacklist.ListPayloadsByServer(ctx, serverID)
 	if err != nil {

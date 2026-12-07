@@ -68,6 +68,11 @@ func main() {
 		applog.Infof("api", "password_migration", map[string]any{"hashed": migrated})
 	}
 	l4Store := store.NewL4Store(connection)
+	// Non-fatal: if the DB user may not drop triggers, new edges keep getting an
+	// L4 config row from the old trigger, which is harmless.
+	if err := l4Store.EnsureSchema(ctx); err != nil {
+		applog.Warnf("api", "l4_trigger_drop_failed", map[string]any{"error": err.Error(), "effect": "new edges still get an L4 config row"})
+	}
 	l4WhitelistStore := store.NewL4WhitelistStore(connection)
 	l4BlacklistStore := store.NewL4BlacklistStore(connection)
 	serverStore := store.NewServerStore(connection, secrets)

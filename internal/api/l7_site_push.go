@@ -951,6 +951,11 @@ func callL7UpdateSite(
 			Name:     edgeLabel(server.Name, server.ID),
 			IP:       strings.TrimSpace(server.IP),
 		}
+		if !edgeServesL7(ctx, server) {
+			info.Error = errEdgeNoL7(server).Error()
+			report.Failed = append(report.Failed, info)
+			continue
+		}
 		if hasLicense {
 			if err := installEdgeSiteLicense(
 				ctx, server, siteID, license.Kind, siteLicenseFileState(license.Status), license.CurrentPeriodEnd, "",
