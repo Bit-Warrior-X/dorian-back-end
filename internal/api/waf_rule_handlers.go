@@ -59,8 +59,16 @@ func requireWafRuleExists(ctx context.Context, wafRules store.WafRuleStore, wafR
 	return err
 }
 
+// wafRuleAdminMessage explains why WAF rule-set writes are refused. Rule sets
+// have no owner and every change is pushed to all sites assigned to the set,
+// which can belong to other tenants, so only Admins may change them.
+const wafRuleAdminMessage = "Only an Admin can change shared WAF rule sets."
+
 func wafRulesHandler(wafRules store.WafRuleStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !isReadMethod(r.Method) && !requireAdminRequest(w, r, wafRuleAdminMessage) {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
@@ -142,6 +150,9 @@ func wafRuleDetailHandler(
 		},
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !isReadMethod(r.Method) && !requireAdminRequest(w, r, wafRuleAdminMessage) {
+			return
+		}
 		path := r.URL.Path
 		if id, ok := parseIDWithSuffix(path, "/waf-rules/", "/duplicate"); ok {
 			if r.Method != http.MethodPost {

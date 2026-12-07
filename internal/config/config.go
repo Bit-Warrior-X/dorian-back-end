@@ -21,6 +21,8 @@ type Config struct {
 	DBName                      string
 	DSN                         string
 	RedisAddr                   string
+	// Host is the API listen address (API_HOST); empty = all interfaces.
+	Host                        string
 	RedisPassword               string
 	AgentScheme                 string
 	AgentPort                   string
@@ -30,6 +32,9 @@ type Config struct {
 	AgentTimeoutSeconds         int
 	DeployLicenseBaseURL        string
 	DeployLicenseTimeoutSeconds int
+	// LicenseServerAPIKey, when set, is sent as X-Dorian-Api-Key on every
+	// request to the deploy_license server.
+	LicenseServerAPIKey         string
 	MetricsPort                 string
 	MetricsBucketPath           string
 	MetricsIspBucketPath        string
@@ -41,6 +46,10 @@ type Config struct {
 	MetricsSiteTrafficPath      string
 	MetricsDomainRequestPath    string
 	MetricsPollIntervalSeconds  int
+	// EdgeLegacyTokenAuth forces the legacy token-in-request auth on every
+	// panel → edge call, even for edges that advertise "hmac-v1". Rollback switch
+	// for EDGE_TOKEN_TRANSPORT_SPEC.md phase 2.
+	EdgeLegacyTokenAuth bool
 	// MetricsScrapeEnabled keeps the legacy Athens :9000 pull collector.
 	// Default false — Angelos pushes closed buckets to report_edge_metrics.
 	MetricsScrapeEnabled bool
@@ -151,6 +160,9 @@ func Load() Config {
 	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
 		cfg.Port = port
 	}
+	if host := strings.TrimSpace(os.Getenv("API_HOST")); host != "" {
+		cfg.Host = host
+	}
 	if dbUser := strings.TrimSpace(os.Getenv("DB_USER")); dbUser != "" {
 		cfg.DBUser = dbUser
 	}
@@ -198,6 +210,9 @@ func Load() Config {
 	if deployURL := strings.TrimSpace(os.Getenv("DEPLOY_LICENSE_BASE_URL")); deployURL != "" {
 		cfg.DeployLicenseBaseURL = deployURL
 	}
+	if key := strings.TrimSpace(os.Getenv("LICENSE_SERVER_API_KEY")); key != "" {
+		cfg.LicenseServerAPIKey = key
+	}
 	if timeoutRaw := strings.TrimSpace(os.Getenv("DEPLOY_LICENSE_TIMEOUT_SECONDS")); timeoutRaw != "" {
 		if parsed, err := strconv.Atoi(timeoutRaw); err == nil && parsed > 0 {
 			cfg.DeployLicenseTimeoutSeconds = parsed
@@ -238,6 +253,9 @@ func Load() Config {
 		if parsed, err := strconv.Atoi(pollRaw); err == nil && parsed > 0 {
 			cfg.MetricsPollIntervalSeconds = parsed
 		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("EDGE_LEGACY_TOKEN_AUTH")); raw != "" {
+		cfg.EdgeLegacyTokenAuth = parseEnvBool(raw, false)
 	}
 	if scrapeRaw := strings.TrimSpace(os.Getenv("METRICS_SCRAPE_ENABLED")); scrapeRaw != "" {
 		cfg.MetricsScrapeEnabled = parseEnvBool(scrapeRaw, false)
@@ -443,6 +461,7 @@ type fileConfig struct {
 	AgentTimeoutSeconds         *int     `json:"agentTimeoutSeconds"`
 	DeployLicenseBaseURL        *string  `json:"deployLicenseBaseURL"`
 	DeployLicenseTimeoutSeconds *int     `json:"deployLicenseTimeoutSeconds"`
+	LicenseServerAPIKey         *string  `json:"licenseServerApiKey"`
 	MetricsPort                 *string  `json:"metricsPort"`
 	MetricsBucketPath           *string  `json:"metricsBucketPath"`
 	MetricsIspBucketPath        *string  `json:"metricsIspBucketPath"`
@@ -547,6 +566,9 @@ func applyFileConfig(cfg *Config, fileCfg fileConfig) {
 	}
 	if fileCfg.DeployLicenseTimeoutSeconds != nil && *fileCfg.DeployLicenseTimeoutSeconds > 0 {
 		cfg.DeployLicenseTimeoutSeconds = *fileCfg.DeployLicenseTimeoutSeconds
+	}
+	if fileCfg.LicenseServerAPIKey != nil && strings.TrimSpace(*fileCfg.LicenseServerAPIKey) != "" {
+		cfg.LicenseServerAPIKey = strings.TrimSpace(*fileCfg.LicenseServerAPIKey)
 	}
 	if fileCfg.MetricsPort != nil && strings.TrimSpace(*fileCfg.MetricsPort) != "" {
 		cfg.MetricsPort = strings.TrimSpace(*fileCfg.MetricsPort)

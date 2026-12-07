@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -140,8 +141,65 @@ func withRequestLogging(next http.Handler) http.Handler {
 			fields["remote"] = remote
 		}
 		if q := r.URL.RawQuery; q != "" {
-			fields["query"] = oneLineLogPreview(q, 200)
+			fields["query"] = oneLineLogPreview(redactQueryForLog(q), 200)
 		}
 		applog.Event(level, "api", "http_request", fields)
+	})
+}
+
+// sensitiveQueryKeys are query parameters whose values never reach the logs.
+var sensitiveQueryKeys = map[string]bool{
+	"token": true, "access_token": true, "refresh_token": true, "id_token": true,
+	"api_key": true, "apikey": true, "key": true, "secret": true, "client_secret": true,
+	"password": true, "pass": true, "passwd": true, "code": true, "signature": true, "sig": true,
+}
+
+func isSensitiveQueryKey(key string) bool {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if sensitiveQueryKeys[key] {
+		return true
+	}
+	for _, part := range []string{"token", "secret", "password", "passwd", "api_key", "apikey"} {
+		if strings.Contains(key, part) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactQueryForLog replaces the values of credential-like query parameters
+// (e.g. ?access_token= on the access-log WebSocket) with REDACTED. It keeps the
+// original order and does not fail on malformed queries.
+func redactQueryForLog(rawQuery string) string {
+	parts := strings.Split(rawQuery, "&")
+	for i, part := range parts {
+		name, _, hasValue := strings.Cut(part, "=")
+		if !hasValue {
+			continue
+		}
+		key, err := url.QueryUnescape(name)
+		if err != nil {
+			key = name
+		}
+		if isSensitiveQueryKey(key) {
+			parts[i] = name + "=REDACTED"
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+// publicRequestBodyLimit caps bodies on unauthenticated endpoints (edge reports,
+// get_*_ips, login). Edge reports are small JSON documents; report_xdp already
+// reads at most 1 MiB.
+const publicRequestBodyLimit = 8 << 20
+
+// withPublicBodyLimit bounds request bodies on the public (no-auth) paths so an
+// anonymous caller cannot stream an unbounded body into a JSON decoder.
+func withPublicBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && isPublicAuthPath(r.Method, r.URL.Path) {
+			r.Body = http.MaxBytesReader(w, r.Body, publicRequestBodyLimit)
+		}
+		next.ServeHTTP(w, r)
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -643,11 +644,16 @@ func registerRoutes(
 	}
 	if certIssuer != nil {
 		certIssuer.SetAfterIssue(func(ctx context.Context, siteID int64) error {
+			current, err := sites.Get(ctx, siteID)
+			if err != nil {
+				return err
+			}
 			report, err := callL7UpdateSite(ctx, servers, sites, siteID, l7Deps)
 			if err != nil {
 				return err
 			}
-			_, err = applySiteEdgeSync(ctx, sites, siteListeningPorts, siteID, report)
+			// Background renewal: never drop an edge because it was briefly unreachable.
+			_, err = applySiteEdgeSync(ctx, sites, siteListeningPorts, siteID, report, current.ServerIDs)
 			return err
 		})
 	}
@@ -3674,6 +3680,7 @@ func createDeployLicenseServer(ctx context.Context, cfg config.Config, payload s
 		logDeployLicenseEvent("create_server_build_error", map[string]any{"error": err.Error()})
 		return deployCreateServerResponse{}, fmt.Errorf("build deploy request: %w", err)
 	}
+	setLicenseServerAuth(req, cfg.LicenseServerAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
@@ -3763,6 +3770,7 @@ func fetchDeployLicenseVersions(ctx context.Context, cfg config.Config) (deployL
 	if err != nil {
 		return deployLicenseVersionsEnvelope{}, fmt.Errorf("build get_versions request: %w", err)
 	}
+	setLicenseServerAuth(req, cfg.LicenseServerAPIKey)
 	resp, err := client.Do(req)
 	if err != nil {
 		logDeployLicenseClientf("get_versions HTTP error: %v", err)
@@ -3857,6 +3865,11 @@ func probeHostVersionsHandler(cfg config.Config) http.HandlerFunc {
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		// Probing SSHes to an arbitrary host; only the admin create-edge flow uses it
+		// (customers order edges instead).
+		if !requireAdminRequest(w, r, "Only an Admin can probe a host.") {
+			return
+		}
 		var payload probeHostVersionsRequest
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
@@ -3869,6 +3882,16 @@ func probeHostVersionsHandler(cfg config.Config) http.HandlerFunc {
 		if ip == "" || sshUser == "" {
 			writeError(w, http.StatusBadRequest, "ip and sshUser are required")
 			return
+		}
+		if !validEdgeHost(ip) {
+			writeError(w, http.StatusBadRequest, "ip must be an IP address or hostname")
+			return
+		}
+		if sshPort != "" {
+			if port, err := strconv.Atoi(sshPort); err != nil || port < 1 || port > 65535 {
+				writeError(w, http.StatusBadRequest, "sshPort must be between 1 and 65535")
+				return
+			}
 		}
 		sshKey := payload.SSHPrivateKey
 		if err := applySSHCredentials(payload.SSHAuthType, &sshPass, &sshKey, &payload.SSHKeyPassphrase); err != nil {
@@ -3964,6 +3987,7 @@ func deployLicenseUpgradeVersion(ctx context.Context, cfg config.Config, view st
 	if err != nil {
 		return deployCreateServerResponse{}, fmt.Errorf("build upgrade_version request: %w", err)
 	}
+	setLicenseServerAuth(req, cfg.LicenseServerAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -4045,6 +4069,7 @@ func deployLicenseUpgradeLicense(ctx context.Context, cfg config.Config, view st
 	if err != nil {
 		return deployCreateServerResponse{}, fmt.Errorf("build upgrade_license request: %w", err)
 	}
+	setLicenseServerAuth(req, cfg.LicenseServerAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -4332,6 +4357,36 @@ type serverUpdatePayload struct {
 	SSHKeyPassphrase string `json:"sshKeyPassphrase"`
 }
 
+// validEdgeHost accepts an IP address or a plain DNS hostname (no port, scheme or path).
+func validEdgeHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	return len(host) <= 253 && orderHostPattern.MatchString(host)
+}
+
+// serverUpdateAdminField names the first admin-only field a non-admin tried to
+// change. Blank or unchanged values are allowed: blank keeps the stored value.
+func serverUpdateAdminField(before store.ServerView, payload serverUpdatePayload) string {
+	changed := func(value, current string) bool {
+		value = strings.TrimSpace(value)
+		return value != "" && value != strings.TrimSpace(current)
+	}
+	switch {
+	case changed(payload.IP, before.IP):
+		return "ip"
+	case changed(payload.LicenseType, before.License):
+		return "licenseType"
+	case changed(payload.LicenseFile, before.LicenseFile):
+		return "licenseFile"
+	case changed(payload.Status, before.Status):
+		return "status"
+	case changed(payload.Version, before.Version):
+		return "version"
+	}
+	return ""
+}
+
 type wafWhitelistPayload struct {
 	IPs         string `json:"ips"`
 	URL         string `json:"url"`
@@ -4587,6 +4642,13 @@ func serverBlacklistHandler(servers store.ServerStore, sites store.SiteStore, bl
 						return
 					}
 				}
+				if allowed, err := viewerScopeFromContext(r.Context()).canTouchServerOrSite(r.Context(), sites, payload.ServerID, payload.SiteID); err != nil {
+					writeError(w, http.StatusInternalServerError, "failed to load site")
+					return
+				} else if !allowed {
+					writeError(w, http.StatusNotFound, "server not found")
+					return
+				}
 				ipAddress := strings.TrimSpace(payload.IPAddress)
 				if ipAddress == "" {
 					writeError(w, http.StatusBadRequest, "ipAddress is required")
@@ -4639,6 +4701,16 @@ func serverBlacklistHandler(servers store.ServerStore, sites store.SiteStore, bl
 					}
 					serverID = parsed
 				}
+				// serverId=0 flushes every edge: Admins only. Others must name
+				// one of their own edges.
+				if serverID == 0 {
+					if !requireAdminRequest(w, r, "Only an Admin can flush temporary blocks on every edge; pass serverId.") {
+						return
+					}
+				} else if !viewerScopeFromContext(r.Context()).canSeeServer(serverID) {
+					writeError(w, http.StatusNotFound, "server not found")
+					return
+				}
 				if err := flushTemporaryBlocks(r.Context(), servers, blacklist, agentClient, serverID); err != nil {
 					var agentErr AgentResponseError
 					if errors.As(err, &agentErr) {
@@ -4690,7 +4762,16 @@ func serverBlacklistHandler(servers store.ServerStore, sites store.SiteStore, bl
 			}
 			serverID = parsed
 		}
+		viewer := viewerScopeFromContext(r.Context())
+		if serverID > 0 && !viewer.canSeeServer(serverID) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
 		stored, storedErr := blacklist.GetPayload(r.Context(), entryID)
+		if storedErr != nil && !store.IsNotFound(storedErr) {
+			writeError(w, http.StatusInternalServerError, "failed to load blacklist entry")
+			return
+		}
 		if store.IsNotFound(storedErr) {
 			live, liveErr := blacklist.GetL4Temporary(r.Context(), entryID)
 			if liveErr != nil {
@@ -4699,6 +4780,13 @@ func serverBlacklistHandler(servers store.ServerStore, sites store.SiteStore, bl
 					return
 				}
 				writeError(w, http.StatusInternalServerError, "failed to load blacklist entry")
+				return
+			}
+			if allowed, err := viewer.canTouchServerOrSite(r.Context(), sites, live.ServerID, live.SiteID); err != nil {
+				writeError(w, http.StatusInternalServerError, "failed to load blacklist entry")
+				return
+			} else if !allowed {
+				writeError(w, http.StatusNotFound, "not found")
 				return
 			}
 			if serverID == 0 {
@@ -4722,7 +4810,14 @@ func serverBlacklistHandler(servers store.ServerStore, sites store.SiteStore, bl
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if serverID == 0 && storedErr == nil {
+		if allowed, err := viewer.canTouchServerOrSite(r.Context(), sites, stored.ServerID, stored.SiteID); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load blacklist entry")
+			return
+		} else if !allowed {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		if serverID == 0 {
 			serverID = stored.ServerID
 		}
 		if err := blacklist.Delete(r.Context(), entryID); err != nil {
@@ -6341,6 +6436,19 @@ func serverDetailHandler(
 				writeError(w, http.StatusInternalServerError, "failed to load server")
 				return
 			}
+			if ip := strings.TrimSpace(payload.IP); ip != "" && !validEdgeHost(ip) {
+				writeError(w, http.StatusBadRequest, "ip must be an IP address or hostname")
+				return
+			}
+			if !requestIsAdmin(r) {
+				if field := serverUpdateAdminField(before, payload); field != "" {
+					writeJSON(w, http.StatusForbidden, errorResponse{
+						Error:   "admin_required",
+						Message: "Only an Admin can change an edge's " + field + ".",
+					})
+					return
+				}
+			}
 			creds, err := resolveSSHCredentialUpdate(before, payload)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
@@ -6381,6 +6489,9 @@ func serverDetailHandler(
 			}
 			writeJSON(w, http.StatusOK, view)
 		case http.MethodDelete:
+			if !requireAdminRequest(w, r, "Only an Admin can delete an edge.") {
+				return
+			}
 			before, err := servers.GetView(r.Context(), serverID)
 			if err != nil && !store.IsNotFound(err) {
 				writeError(w, http.StatusInternalServerError, "failed to load server")
@@ -7157,7 +7268,7 @@ func sitesHandler(
 				writeError(w, http.StatusBadGateway, err.Error())
 				return
 			}
-			finalSite, err := applySiteEdgeSync(r.Context(), sites, siteListeningPorts, updated.ID, report)
+			finalSite, err := applySiteEdgeSync(r.Context(), sites, siteListeningPorts, updated.ID, report, nil)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return

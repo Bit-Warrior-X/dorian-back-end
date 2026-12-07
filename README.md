@@ -97,6 +97,9 @@ Settings can be provided via environment variables or `config.json` (gitignored)
 | `AGENT_TIMEOUT_SECONDS` | `3` | Agent request timeout |
 | `DEPLOY_LICENSE_BASE_URL` | `http://127.0.0.1:9090` | License deployment service URL |
 | `DEPLOY_LICENSE_TIMEOUT_SECONDS` | `900` | Deploy operation timeout |
+| `LICENSE_SERVER_API_KEY` | _(empty)_ | Sent as `X-Dorian-Api-Key` on every license-server request (config.json: `licenseServerApiKey`) |
+| `API_HOST` | _(empty: all interfaces)_ | Listen address; use `127.0.0.1` when nginx on the same host proxies the API |
+| `EDGE_LEGACY_TOKEN_AUTH` | `false` | Rollback switch: keep sending the edge token in request bodies/queries even to edges that advertise `auth_caps: ["hmac-v1"]` (see `EDGE_TOKEN_TRANSPORT_SPEC.md`) |
 
 ### Metrics collection
 

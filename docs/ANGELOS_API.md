@@ -51,10 +51,17 @@ Source of truth in code:
 
 ### Authentication
 
-| Layer | Behavior |
+Every panel → edge request (`/API/L4/*`, `/API/L7/*`, `/API/license/*`, `GET /API/attacks`,
+`GET /API/L7/l7_attack`) carries the v1 signature below. What else is sent depends on what
+the edge advertised in `auth_caps` on its latest `report_edge_metrics`
+(see `EDGE_TOKEN_TRANSPORT_SPEC.md`):
+
+| Edge advertises | Also sent |
 |-------|----------|
-| **L7** | Signed with the edge's `servers.token` (headers below). The token itself is never sent. |
-| **L4** | Body field `token` = edge `servers.token` (falls back to `AGENT_TOKEN`). Optional header `Authorization: Bearer {AGENT_TOKEN}` when configured. |
+| nothing (legacy) | L4: body `token` = edge `servers.token` (falls back to `AGENT_TOKEN`) and `Authorization: Bearer {AGENT_TOKEN}` when configured. Shield and `/API/license/*`: body `token`. `l7_attack`: `?token=` and `Authorization: Bearer`. |
+| `"auth_caps": ["hmac-v1"]` | Nothing: no `token` field, query parameter or `Authorization` header. Angelos must authenticate by the signature alone. |
+
+The panel can force legacy mode for every edge with `EDGE_LEGACY_TOKEN_AUTH=true`.
 
 #### L7 request signature (Angelos must enforce)
 

@@ -69,6 +69,7 @@ func NewRouter(
 
 	agentClient := NewAgentClient(cfg)
 	configureL7Edge(cfg)
+	configureEdgeAuth(cfg.EdgeLegacyTokenAuth)
 	account := newAccountServices(cfg, users, mfa, sessions, panelSettings, userTokens, auditLogs)
 	registerRoutes(mux, cfg, agentClient, account, users, mfa, loginThrottle, auditLogs, apiTokens, licensePlans, servers, l4, l4Whitelist, l4Blacklist, l4LiveAttack, l4AttackStats, l7BlockEvents, securityEvents, serverTrafficStats, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, listeningPorts, cacheRules, compressSettings, blacklist, sites, wafRules, siteListeningPorts, originRoutes, l7Guard, l7Attacks, hostSamples, shieldSettings, shieldUserBlocks, shieldSharing, shieldFilters, shieldDecisions, shieldCLI, shieldFeeds, certIssuer, dbConn)
 	registerNotificationRoutes(mux, notifications)
@@ -111,6 +112,7 @@ func NewRouter(
 	viewerOwnedSiteIDs = orders.OwnedSiteIDs
 	panelOrderStore = orders
 	panelDeployLicenseBaseURL = strings.TrimSpace(cfg.DeployLicenseBaseURL)
+	panelLicenseServerAPIKey = strings.TrimSpace(cfg.LicenseServerAPIKey)
 
 	auditResolver := &auditResolver{users: users, servers: servers, sites: sites, wafRules: wafRules, tokens: apiTokens}
 
@@ -119,6 +121,7 @@ func NewRouter(
 	handler = withAuditLogging(auditLogs, auditResolver, handler)
 	handler = withViewerScope(users, handler)
 	handler = withAuth(cfg, apiTokens, sessions, panelSettings, handler)
+	handler = withPublicBodyLimit(handler)
 	handler = withCORS(cfg, handler)
 	handler = withRequestLogging(handler)
 

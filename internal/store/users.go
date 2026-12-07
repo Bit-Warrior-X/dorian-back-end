@@ -448,6 +448,9 @@ func (store *userStore) UpdateUserServers(ctx context.Context, userID int64, ser
 
 var errNotFound = errors.New("not found")
 
+// ErrNotFound is the error IsNotFound matches, for fakes in other packages' tests.
+var ErrNotFound = errNotFound
+
 func IsNotFound(err error) bool {
 	return errors.Is(err, errNotFound)
 }

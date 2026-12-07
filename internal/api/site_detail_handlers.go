@@ -2036,7 +2036,7 @@ func siteDetailHandler(
 				return
 			}
 			report = mergeEdgeSyncWarnings(report, domainReport)
-			finalSite, err := applySiteEdgeSync(r.Context(), sites, siteListeningPorts, updated.ID, report)
+			finalSite, err := applySiteEdgeSync(r.Context(), sites, siteListeningPorts, updated.ID, report, existing.ServerIDs)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return

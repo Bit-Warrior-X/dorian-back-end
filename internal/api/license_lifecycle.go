@@ -195,6 +195,9 @@ func licenseGuardErrorCode(status int) string {
 	if status == http.StatusLocked {
 		return "license_expired"
 	}
+	if status == http.StatusServiceUnavailable {
+		return "license_check_unavailable"
+	}
 	return "license_required"
 }
 
@@ -231,7 +234,7 @@ func (g licenseGuard) decide(r *http.Request) (int, string) {
 		}
 		license, err := g.orders.LicenseFor(ctx, store.LicenseScopeServer, id)
 		if err != nil {
-			return 0, ""
+			return licenseLookupFailure(err)
 		}
 		if blocked, message := licenseLocked(license); blocked {
 			return http.StatusLocked, message
@@ -258,7 +261,7 @@ func (g licenseGuard) decide(r *http.Request) (int, string) {
 		}
 		license, err := g.orders.LicenseFor(ctx, store.LicenseScopeSite, id)
 		if err != nil {
-			return 0, ""
+			return licenseLookupFailure(err)
 		}
 		if blocked, message := licenseLocked(license); blocked {
 			return http.StatusLocked, message
@@ -268,6 +271,17 @@ func (g licenseGuard) decide(r *http.Request) (int, string) {
 		}
 	}
 	return 0, ""
+}
+
+// licenseLookupFailure lets writes through when the target simply has no
+// license row (admin-created edges, sites on unlicensed edges, legacy rows) and
+// fails closed when the license store itself could not be read.
+func licenseLookupFailure(err error) (int, string) {
+	if store.IsNotFound(err) {
+		return 0, ""
+	}
+	log.Printf("[api] license guard: license lookup failed: %v", err)
+	return http.StatusServiceUnavailable, "License check is temporarily unavailable. Please try again."
 }
 
 // serverWriteLayer maps an edge sub-resource to the protection layer it controls.

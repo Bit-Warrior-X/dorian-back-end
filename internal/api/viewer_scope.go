@@ -207,3 +207,56 @@ func leadingPathID(path, collection string) int64 {
 	}
 	return parseAuditID(segs[1])
 }
+
+// requestIsAdmin reports whether the authenticated caller is an Admin. A request
+// without a principal is not an Admin.
+func requestIsAdmin(r *http.Request) bool {
+	principal, ok := AuthPrincipalFromContext(r.Context())
+	return ok && strings.EqualFold(principal.Role, "Admin")
+}
+
+// requireAdminRequest answers 403 and returns false when the caller is not an Admin.
+func requireAdminRequest(w http.ResponseWriter, r *http.Request, message string) bool {
+	if requestIsAdmin(r) {
+		return true
+	}
+	writeJSON(w, http.StatusForbidden, errorResponse{
+		Error:   "admin_required",
+		Message: message,
+	})
+	return false
+}
+
+// canTouchServerOrSite reports whether the viewer owns the edge or the site an
+// entry belongs to (when both are given, the edge must serve the site). Unrestricted viewers (Admins) always can.
+func (v viewerScope) canTouchServerOrSite(ctx context.Context, sites store.SiteStore, serverID, siteID int64) (bool, error) {
+	if !v.restricted {
+		return true, nil
+	}
+	if serverID > 0 && v.canSeeServer(serverID) {
+		return true, nil
+	}
+	if siteID > 0 && sites != nil {
+		site, err := sites.Get(ctx, siteID)
+		if err != nil {
+			if store.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !v.canSeeSite(site) {
+			return false, nil
+		}
+		if serverID <= 0 {
+			return true, nil
+		}
+		// The edge must serve the viewer's site, not some other tenant's.
+		for _, id := range site.ServerIDs {
+			if id == serverID {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	return false, nil
+}

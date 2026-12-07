@@ -19,8 +19,6 @@ import (
 )
 
 const (
-	//defaultAccessLogPath  = "/var/log/nginx/access.log"
-	defaultAccessLogPath  = "/tmp/on"
 	defaultAccessLogLines = 200
 	maxAccessLogLines     = 2000
 	accessLogStreamMaxDur = 30 * time.Minute
@@ -97,9 +95,11 @@ func streamAccessLog(w http.ResponseWriter, r *http.Request, servers store.Serve
 	}
 
 	lines := parseLogLines(r.URL.Query().Get("lines"))
-	logPath := sanitizeLogPath(r.URL.Query().Get("path"))
-	if logPath == "" {
-		logPath = defaultAccessLogPath
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	logPath := sanitizeLogPath(rawPath)
+	if rawPath != "" && logPath == "" {
+		_ = conn.WriteJSON(errorResponse{Error: "bad request", Message: "path must be a log file under " + strings.Join(accessLogAllowedDirs, ", ")})
+		return
 	}
 
 	dialCtx, cancelDial := context.WithTimeout(r.Context(), 8*time.Second)
@@ -132,6 +132,9 @@ func streamAccessLog(w http.ResponseWriter, r *http.Request, servers store.Serve
 	}
 
 	cmd := fmt.Sprintf("tail -n %d -F %s", lines, logPath)
+	if logPath == "" {
+		cmd = defaultAccessLogTailCmd(lines)
+	}
 	if err := session.Start(cmd); err != nil {
 		_ = conn.WriteJSON(errorResponse{Error: "stream error", Message: "failed to start log stream"})
 		return
@@ -209,9 +212,57 @@ func parseLogLines(raw string) int {
 	return parsed
 }
 
+// Athens access-log directories (current layout first, then legacy); keep in
+// sync with remotesvc/edge_log_paths.go.
+var athensAccessLogDirs = []string{
+	"/usr/local/share/dorian/logs/athens/access",
+	"/usr/local/share/dorian/athens/nginx/logs/access",
+}
+
+// defaultAccessLogTailCmd tails the newest Athens hourly access file when the
+// client does not name one. Every interpolated value is a constant or an int.
+func defaultAccessLogTailCmd(lines int) string {
+	return fmt.Sprintf(
+		`f=; for d in %s %s; do f=$(ls -1t "$d"/access-*.ndjson 2>/dev/null | head -n 1); [ -n "$f" ] && break; done; `+
+			`if [ -z "$f" ]; then echo "no Athens access log found on this edge" >&2; exit 1; fi; exec tail -n %d -F "$f"`,
+		athensAccessLogDirs[0], athensAccessLogDirs[1], lines)
+}
+
+// accessLogAllowedDirs are the edge log directories the stream may tail (see
+// remotesvc/edge_log_paths.go for the current and legacy layouts). Anything
+// else, e.g. /etc/shadow, is refused.
+var accessLogAllowedDirs = []string{
+	"/usr/local/share/dorian/logs/",
+	"/usr/local/share/dorian/athens/nginx/logs/",
+	"/usr/local/share/dorian/sparta/logs/",
+	"/var/log/sparta/",
+	"/var/log/nginx/",
+}
+
+// sanitizeLogPath returns raw when it is a plain absolute file path inside one of
+// accessLogAllowedDirs, and "" otherwise. The result is interpolated into a
+// shell command, so only [A-Za-z0-9/._-] are allowed.
 func sanitizeLogPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
+		return ""
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." || seg == "." {
+			return ""
+		}
+	}
+	if strings.Contains(trimmed, "//") || strings.HasSuffix(trimmed, "/") {
+		return ""
+	}
+	allowed := false
+	for _, dir := range accessLogAllowedDirs {
+		if strings.HasPrefix(trimmed, dir) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
 		return ""
 	}
 	for _, r := range trimmed {
