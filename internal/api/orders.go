@@ -140,6 +140,9 @@ func (svc *orderService) licensesForOrder(ctx context.Context, order store.Order
 		if license.OrderID != nil && *license.OrderID == order.ID {
 			add(license)
 		}
+		if license.RenewalOrderID != nil && *license.RenewalOrderID == order.ID {
+			add(license)
+		}
 	}
 	return out
 }

@@ -5,17 +5,34 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"vue-project-backend/internal/store"
 )
 
+// licenseHistoryEntry is one row in the CDN-style service history timeline.
+// Lifecycle events and commercial order milestones share the same feed.
+type licenseHistoryEntry struct {
+	ID        string                     `json:"id"`
+	Source    string                     `json:"source"` // lifecycle | order
+	EventType string                     `json:"eventType"`
+	Title     string                     `json:"title"`
+	Body      string                     `json:"body,omitempty"`
+	OrderID   *int64                     `json:"orderId,omitempty"`
+	Order     *store.LicenseHistoryOrder `json:"order,omitempty"`
+	Amount    *float64                   `json:"amount,omitempty"`
+	Currency  string                     `json:"currency,omitempty"`
+	At        time.Time                  `json:"at"`
+}
+
 type licenseHistoryResponse struct {
-	License store.License               `json:"license"`
-	Summary store.LicenseHistorySummary `json:"summary"`
-	Events  []store.LicenseEvent        `json:"events"`
-	Orders  []store.LicenseHistoryOrder `json:"orders"`
+	License  store.License                `json:"license"`
+	Summary  store.LicenseHistorySummary  `json:"summary"`
+	Events   []store.LicenseEvent         `json:"events"`
+	Orders   []store.LicenseHistoryOrder  `json:"orders"`
+	Timeline []licenseHistoryEntry        `json:"timeline"`
 }
 
 func (svc *orderService) handleLicenseHistory(w http.ResponseWriter, r *http.Request) {
@@ -43,40 +60,156 @@ func (svc *orderService) handleLicenseHistory(w http.ResponseWriter, r *http.Req
 	}
 	historyOrders := make([]store.LicenseHistoryOrder, 0, len(orders))
 	for _, order := range orders {
-		edgeNames := make([]string, 0)
-		siteDomains := make([]string, 0)
-		for _, edge := range order.Details.Edges {
-			edgeNames = append(edgeNames, firstNonEmpty(edge.Name, edge.IP, fmt.Sprintf("edge #%d", edge.ServerID)))
-		}
-		for _, site := range order.Details.Sites {
-			siteDomains = append(siteDomains, firstNonEmpty(site.Domain, fmt.Sprintf("site #%d", site.SiteID)))
-		}
-		historyOrders = append(historyOrders, store.LicenseHistoryOrder{
-			ID:                order.ID,
-			Kind:              order.Kind,
-			Purpose:           order.Purpose,
-			Status:            order.Status,
-			Period:            order.Period,
-			Currency:          order.Currency,
-			Total:             order.Total,
-			InvoiceNo:         order.InvoiceNo,
-			Summary:           orderNotifySummary(order),
-			PlatformServerIDs: append([]int64{}, order.Details.PlatformServerIDs...),
-			EdgeNames:         edgeNames,
-			SiteDomains:       siteDomains,
-			CreatedAt:         order.CreatedAt,
-			SubmittedAt:       order.SubmittedAt,
-			PaidAt:            order.PaidAt,
-			ActivatedAt:       order.ActivatedAt,
-			CancelledAt:       order.CancelledAt,
-		})
+		historyOrders = append(historyOrders, toHistoryOrder(order))
 	}
 	writeJSON(w, http.StatusOK, licenseHistoryResponse{
-		License: license,
-		Summary: buildLicenseHistorySummary(license, events, historyOrders),
-		Events:  events,
-		Orders:  historyOrders,
+		License:  license,
+		Summary:  buildLicenseHistorySummary(license, events, historyOrders),
+		Events:   events,
+		Orders:   historyOrders,
+		Timeline: buildLicenseTimeline(events, historyOrders),
 	})
+}
+
+func toHistoryOrder(order store.Order) store.LicenseHistoryOrder {
+	edgeNames := make([]string, 0)
+	siteDomains := make([]string, 0)
+	for _, edge := range order.Details.Edges {
+		edgeNames = append(edgeNames, firstNonEmpty(edge.Name, edge.IP, fmt.Sprintf("edge #%d", edge.ServerID)))
+	}
+	for _, site := range order.Details.Sites {
+		siteDomains = append(siteDomains, firstNonEmpty(site.Domain, fmt.Sprintf("site #%d", site.SiteID)))
+	}
+	return store.LicenseHistoryOrder{
+		ID:                order.ID,
+		Kind:              order.Kind,
+		Purpose:           order.Purpose,
+		Status:            order.Status,
+		Period:            order.Period,
+		Currency:          order.Currency,
+		Total:             order.Total,
+		InvoiceNo:         order.InvoiceNo,
+		Summary:           orderNotifySummary(order),
+		PlatformServerIDs: append([]int64{}, order.Details.PlatformServerIDs...),
+		EdgeNames:         edgeNames,
+		SiteDomains:       siteDomains,
+		CreatedAt:         order.CreatedAt,
+		SubmittedAt:       order.SubmittedAt,
+		PaidAt:            order.PaidAt,
+		ActivatedAt:       order.ActivatedAt,
+		CancelledAt:       order.CancelledAt,
+	}
+}
+
+// buildLicenseTimeline merges lifecycle events and commercial order milestones
+// into one newest-first feed so service history reads like a CDN billing ledger.
+func buildLicenseTimeline(events []store.LicenseEvent, orders []store.LicenseHistoryOrder) []licenseHistoryEntry {
+	byOrder := make(map[int64]store.LicenseHistoryOrder, len(orders))
+	for _, order := range orders {
+		byOrder[order.ID] = order
+	}
+	coveredOrders := map[int64]bool{}
+	out := make([]licenseHistoryEntry, 0, len(events)+len(orders))
+
+	for _, event := range events {
+		entry := licenseHistoryEntry{
+			ID:        fmt.Sprintf("event-%d", event.ID),
+			Source:    "lifecycle",
+			EventType: event.EventType,
+			Title:     event.Title,
+			Body:      event.Body,
+			OrderID:   event.OrderID,
+			At:        event.EventAt,
+		}
+		if event.OrderID != nil {
+			coveredOrders[*event.OrderID] = true
+			if order, ok := byOrder[*event.OrderID]; ok {
+				o := order
+				entry.Order = &o
+				if order.Status == store.OrderStatusActive || order.Status == store.OrderStatusCancelled {
+					amount := order.Total
+					entry.Amount = &amount
+					entry.Currency = order.Currency
+				}
+			}
+		}
+		out = append(out, entry)
+	}
+
+	for _, order := range orders {
+		if coveredOrders[order.ID] {
+			continue
+		}
+		entry := orderTimelineEntry(order)
+		o := order
+		entry.Order = &o
+		out = append(out, entry)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].At.Equal(out[j].At) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].At.After(out[j].At)
+	})
+	return out
+}
+
+func orderTimelineEntry(order store.LicenseHistoryOrder) licenseHistoryEntry {
+	orderID := order.ID
+	amount := order.Total
+	entry := licenseHistoryEntry{
+		ID:       fmt.Sprintf("order-%d", order.ID),
+		Source:   "order",
+		OrderID:  &orderID,
+		Amount:   &amount,
+		Currency: order.Currency,
+		At:       order.CreatedAt,
+	}
+	switch {
+	case order.Status == store.OrderStatusCancelled:
+		entry.EventType = "order_cancelled"
+		entry.Title = fmt.Sprintf("Order #%d cancelled", order.ID)
+		entry.Body = firstNonEmpty(order.Summary, orderPurposeLabel(order.Purpose))
+		if order.CancelledAt != nil {
+			entry.At = *order.CancelledAt
+		}
+	case order.Status == store.OrderStatusActive:
+		if order.Kind == store.OrderKindRenewal {
+			entry.EventType = store.LicenseEventRenewed
+			entry.Title = fmt.Sprintf("Renewal completed · order #%d", order.ID)
+		} else {
+			entry.EventType = "order_completed"
+			entry.Title = fmt.Sprintf("Order #%d completed", order.ID)
+		}
+		entry.Body = firstNonEmpty(order.Summary, orderPurposeLabel(order.Purpose))
+		if order.ActivatedAt != nil {
+			entry.At = *order.ActivatedAt
+		} else if order.PaidAt != nil {
+			entry.At = *order.PaidAt
+		}
+	case order.Status == store.OrderStatusAwaitingPayment || order.Status == store.OrderStatusDraft:
+		entry.EventType = "order_open"
+		if order.Kind == store.OrderKindRenewal {
+			entry.Title = fmt.Sprintf("Renewal awaiting payment · order #%d", order.ID)
+		} else {
+			entry.Title = fmt.Sprintf("Order #%d awaiting payment", order.ID)
+		}
+		entry.Body = firstNonEmpty(order.InvoiceNo, order.Summary)
+		if order.SubmittedAt != nil {
+			entry.At = *order.SubmittedAt
+		}
+	default:
+		entry.EventType = "order_progress"
+		entry.Title = fmt.Sprintf("Order #%d · %s", order.ID, strings.ReplaceAll(order.Status, "_", " "))
+		entry.Body = firstNonEmpty(order.Summary, orderPurposeLabel(order.Purpose))
+		if order.PaidAt != nil {
+			entry.At = *order.PaidAt
+		} else if order.SubmittedAt != nil {
+			entry.At = *order.SubmittedAt
+		}
+	}
+	return entry
 }
 
 func buildLicenseHistorySummary(license store.License, events []store.LicenseEvent, orders []store.LicenseHistoryOrder) store.LicenseHistorySummary {
@@ -163,7 +296,7 @@ func (svc *orderService) backfillLicenseHistory(ctx context.Context, license sto
 			at = *order.SubmittedAt
 		}
 		eventType := store.LicenseEventActivated
-		title := fmt.Sprintf("Licensed via order #%d", order.ID)
+		title := fmt.Sprintf("Service activated via order #%d", order.ID)
 		body := orderNotifySummary(order)
 		priorActive := false
 		for j := i + 1; j < len(orders); j++ {
@@ -174,10 +307,10 @@ func (svc *orderService) backfillLicenseHistory(ctx context.Context, license sto
 		}
 		if order.Kind == store.OrderKindRenewal {
 			eventType = store.LicenseEventRenewed
-			title = fmt.Sprintf("Renewed via order #%d", order.ID)
+			title = fmt.Sprintf("Service renewed via order #%d", order.ID)
 		} else if priorActive {
 			eventType = store.LicenseEventReactivated
-			title = fmt.Sprintf("Re-ordered via order #%d", order.ID)
+			title = fmt.Sprintf("Service re-ordered via order #%d", order.ID)
 		}
 		if order.Status == store.OrderStatusCancelled {
 			eventType = "order_cancelled"
@@ -201,8 +334,8 @@ func (svc *orderService) backfillLicenseHistory(ctx context.Context, license sto
 	}
 	if license.Status == store.LicenseStatusCancelled || license.CancelAtEnd {
 		eventType := store.LicenseEventCancelled
-		title := fmt.Sprintf("License cancelled: %s", name)
-		body := "License ended."
+		title := fmt.Sprintf("Service cancelled: %s", name)
+		body := "Service ended."
 		if license.CancelAtEnd && license.Status != store.LicenseStatusCancelled {
 			eventType = store.LicenseEventCancelScheduled
 			title = fmt.Sprintf("Cancellation scheduled: %s", name)
@@ -226,17 +359,17 @@ func (svc *orderService) backfillLicenseHistory(ctx context.Context, license sto
 func licenseEventTitle(eventType, name string) string {
 	switch eventType {
 	case store.LicenseEventActivated:
-		return "License activated: " + name
+		return "Service activated: " + name
 	case store.LicenseEventReactivated:
-		return "License re-activated: " + name
+		return "Service re-activated: " + name
 	case store.LicenseEventCancelled:
-		return "License cancelled: " + name
+		return "Service cancelled: " + name
 	case store.LicenseEventCancelScheduled:
 		return "Cancellation scheduled: " + name
 	case store.LicenseEventResumed:
 		return "Cancellation undone: " + name
 	case store.LicenseEventRenewed:
-		return "License renewed: " + name
+		return "Service renewed: " + name
 	default:
 		return strings.TrimSpace(eventType + " · " + name)
 	}

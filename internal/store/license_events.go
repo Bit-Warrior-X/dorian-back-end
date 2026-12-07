@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// License event types recorded for the Licensing history panel.
+// License event types recorded for the Services billing-history panel.
 const (
 	LicenseEventActivated       = "activated"
 	LicenseEventCancelled       = "cancelled"
@@ -157,24 +157,64 @@ func (s *orderStore) ListLicenseEventsForTarget(ctx context.Context, scope strin
 	return out, rows.Err()
 }
 
-// ListOrdersForTarget returns orders that placed or renewed this site/edge.
+// ListOrdersForTarget returns orders that placed, upgraded, or renewed this site/edge.
+// Renewal orders are matched through renewLicenseIds and through the license's
+// order_id / renewal_order_id pointers so history stays complete.
 func (s *orderStore) ListOrdersForTarget(ctx context.Context, userID int64, scope string, targetID int64) ([]Order, error) {
 	orders, err := s.List(ctx, userID, nil)
 	if err != nil {
 		return nil, err
 	}
+	licenseIDs, linkedOrderIDs, err := s.licenseLinksForTarget(ctx, userID, scope, targetID)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]Order, 0)
+	seen := map[int64]bool{}
 	for _, order := range orders {
-		if orderTouchesTarget(order, scope, targetID) {
+		if seen[order.ID] {
+			continue
+		}
+		if orderTouchesTarget(order, scope, targetID, licenseIDs) || linkedOrderIDs[order.ID] {
+			seen[order.ID] = true
 			out = append(out, order)
 		}
 	}
 	return out, nil
 }
 
-func orderTouchesTarget(order Order, scope string, targetID int64) bool {
+// licenseLinksForTarget returns license IDs for this object and order IDs already
+// linked on those license rows (issuing order or open renewal).
+func (s *orderStore) licenseLinksForTarget(ctx context.Context, userID int64, scope string, targetID int64) (map[int64]bool, map[int64]bool, error) {
+	licenses, err := s.ListLicenses(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	licenseIDs := map[int64]bool{}
+	orderIDs := map[int64]bool{}
+	for _, license := range licenses {
+		if license.Scope != scope || license.TargetID != targetID {
+			continue
+		}
+		licenseIDs[license.ID] = true
+		if license.OrderID != nil && *license.OrderID > 0 {
+			orderIDs[*license.OrderID] = true
+		}
+		if license.RenewalOrderID != nil && *license.RenewalOrderID > 0 {
+			orderIDs[*license.RenewalOrderID] = true
+		}
+	}
+	return licenseIDs, orderIDs, nil
+}
+
+func orderTouchesTarget(order Order, scope string, targetID int64, licenseIDs map[int64]bool) bool {
 	if targetID <= 0 {
 		return false
+	}
+	for _, id := range order.Details.RenewLicenseIDs {
+		if licenseIDs[id] {
+			return true
+		}
 	}
 	if scope == LicenseScopeSite {
 		for _, site := range order.Details.Sites {
