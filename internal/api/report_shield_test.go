@@ -156,7 +156,7 @@ func TestReportShieldDecisionAcceptsBearerAndDryRun(t *testing.T) {
 		"edge-tok": {ID: 42, Name: "edge-a"},
 	}}
 	decisions := &stubShieldDecisions{}
-	handler := reportShieldDecisionHandler(servers, decisions)
+	handler := reportShieldDecisionHandler(servers, decisions, nil)
 
 	body := `{"site_id":9,"ip":"203.0.113.8","username":"u1","decision":"filter","dry_run":true,"path":"/player_api.php","detail":"ua match"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/report_shield_decision", strings.NewReader(body))
@@ -218,7 +218,7 @@ func TestReportMacScanAcceptsBearer(t *testing.T) {
 }
 
 func TestReportShieldDecisionMissingTokenForbidden(t *testing.T) {
-	handler := reportShieldDecisionHandler(stubServersByToken{byToken: map[string]store.Server{}}, &stubShieldDecisions{})
+	handler := reportShieldDecisionHandler(stubServersByToken{byToken: map[string]store.Server{}}, &stubShieldDecisions{}, nil)
 	req := httptest.NewRequest(http.MethodPost, "/api/report_shield_decision", strings.NewReader(`{"site_id":1,"decision":"ban"}`))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

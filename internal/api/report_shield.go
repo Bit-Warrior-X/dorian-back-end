@@ -1,16 +1,18 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"vue-project-backend/internal/store"
 )
 
 type reportSharingPayload struct {
-	Token string                      `json:"token"`
+	Token string                        `json:"token"`
 	Event store.ShieldSharingEventInput `json:"event"`
 	// Flat fields also accepted for simpler edge agents.
 	SiteID        int64    `json:"site_id"`
@@ -108,6 +110,7 @@ func reportSharingEventHandler(
 func reportShieldDecisionHandler(
 	servers store.ServerStore,
 	decisions store.ShieldDecisionStore,
+	attackAlerts *attackStateAlerts,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -164,6 +167,14 @@ func reportShieldDecisionHandler(
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if attackAlerts != nil && strings.EqualFold(created.Decision, shieldDecisionAttackState) {
+			// Off the edge's request: alarms touch several rows per user.
+			go func(server store.Server, d store.ShieldDecision) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				attackAlerts.notify(ctx, server, d)
+			}(server, created)
 		}
 		writeJSON(w, http.StatusCreated, created)
 	}

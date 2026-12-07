@@ -272,7 +272,6 @@ func handleShieldOverview(
 	edges := make([]store.ShieldEdgeBrief, 0, len(site.ServerIDs))
 	anyL4Running := false
 	anyL7Running := false
-	anyAttackDetect := false
 	for _, edgeID := range site.ServerIDs {
 		brief := store.ShieldEdgeBrief{ID: edgeID, Name: "Edge"}
 		if edge, err := servers.GetView(r.Context(), edgeID); err == nil {
@@ -284,9 +283,6 @@ func handleShieldOverview(
 			}
 			if isRuntimeUp(edge.L7Status) {
 				anyL7Running = true
-			}
-			if state, err := l7Guard.Get(r.Context(), edgeID); err == nil && state.L7Guard.AttackDetect {
-				anyAttackDetect = true
 			}
 		}
 		edges = append(edges, brief)
@@ -302,7 +298,7 @@ func handleShieldOverview(
 		badIPChip(feedStatuses),
 		rateLimitChip(settings),
 		scanChip(settings),
-		attackModeChip(settings, anyAttackDetect, anyL7Running),
+		attackModeChip(settings, anyL7Running),
 		sharingChip(settings),
 	}
 	if settings.Enabled {
@@ -443,26 +439,29 @@ func macScanChip(settings store.ShieldSettings) store.ShieldLayerChip {
 	return chip
 }
 
-func attackModeChip(settings store.ShieldSettings, guardDetect, l7Up bool) store.ShieldLayerChip {
+func attackModeChip(settings store.ShieldSettings, l7Up bool) store.ShieldLayerChip {
+	// Enforced per site by the edges' Athens (resty.site_attack), separate
+	// from the per-edge L7 Guard detector.
 	chip := store.ShieldLayerChip{
 		ID:     "attack_mode",
 		Label:  "Attack mode",
-		Source: "l7_guard",
+		Source: "athens",
 	}
 	switch settings.AttackMode {
 	case store.ShieldAttackModeOff:
 		chip.State = "off"
 		chip.Detail = "Off"
+		return chip
 	case store.ShieldAttackModeAlways:
 		chip.State = "ok"
-		chip.Detail = fmt.Sprintf("Always · %d rpm", settings.AttackThresholdRPM)
+		chip.Detail = "Always on · new IPs limited"
 	default:
 		chip.State = "ok"
 		chip.Detail = fmt.Sprintf("Auto · %d rpm / %.0f×", settings.AttackThresholdRPM, settings.AttackMultiple)
-		if !guardDetect && l7Up {
-			chip.State = "warn"
-			chip.Detail += " · detect off"
-		}
+	}
+	if !l7Up {
+		chip.State = "warn"
+		chip.Detail += " · no L7 edge running"
 	}
 	return chip
 }

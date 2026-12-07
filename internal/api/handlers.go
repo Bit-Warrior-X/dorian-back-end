@@ -356,6 +356,7 @@ func registerRoutes(
 	certIssuer *acme.Issuer,
 	dbConn *sql.DB,
 ) {
+	attackAlerts := newAttackStateAlerts(dbConn, sites)
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/api/v1/health", healthHandler)
 	mux.HandleFunc("/api/v1/status", statusHandler)
@@ -380,9 +381,9 @@ func registerRoutes(
 	mux.HandleFunc("/report_mac_scan", reportMacScanHandler(servers, shieldSharing))
 	mux.HandleFunc("/api/report_mac_scan", reportMacScanHandler(servers, shieldSharing))
 	mux.HandleFunc("/api/v1/report_mac_scan", reportMacScanHandler(servers, shieldSharing))
-	mux.HandleFunc("/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions))
-	mux.HandleFunc("/api/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions))
-	mux.HandleFunc("/api/v1/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions))
+	mux.HandleFunc("/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions, attackAlerts))
+	mux.HandleFunc("/api/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions, attackAlerts))
+	mux.HandleFunc("/api/v1/report_shield_decision", reportShieldDecisionHandler(servers, shieldDecisions, attackAlerts))
 	mux.HandleFunc("/dashboard/summary", dashboardSummaryHandler(users, servers, sites, blacklist, securityEvents, serverTrafficStats))
 	mux.HandleFunc("/api/v1/dashboard/summary", dashboardSummaryHandler(users, servers, sites, blacklist, securityEvents, serverTrafficStats))
 	mux.HandleFunc("/dashboard/security-events", dashboardSecurityEventsHandler(securityEvents))

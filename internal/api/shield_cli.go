@@ -429,7 +429,7 @@ func answerShieldQuestion(r *http.Request, siteID int64, question string, deps s
 
 	switch {
 	case strings.Contains(q, "attack"):
-		return fmt.Sprintf("This site's attack mode is saved as %q (auto: above %d requests/min or %.0f× your usual level). Flood detection itself runs per edge under Edge settings → L7 Guard; edges do not apply a per-site attack mode yet.", settings.AttackMode, settings.AttackThresholdRPM, settings.AttackMultiple)
+		return fmt.Sprintf("This site's attack mode is saved as %q (auto: above %d requests/min or %.0f× your usual level). While armed, IPs new to the site may send 60 requests per 10 s (more are refused, 180 bans the IP for 10 minutes); visitors who already had answers are not limited, so viewers keep watching. The normal level is learned over the first 10 minutes of traffic. Start, peaks and end show up as alarms and in the decision log. L7 Guard (Edge settings) still runs per edge on top.", settings.AttackMode, settings.AttackThresholdRPM, settings.AttackMultiple)
 	case strings.Contains(q, "add-on") || strings.Contains(q, "addon") || strings.Contains(q, "xtream") || strings.Contains(q, "iptv") || strings.Contains(q, "profile"):
 		if !settings.Enabled {
 			return "The Proxy Shield add-on is off for this site, so only the WAF and its general edge rules apply. Turn it on under Proxy Shield → Setup and pick the Xtream / IPTV profile for an Xtream Codes or XUI panel."
