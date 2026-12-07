@@ -657,6 +657,23 @@ func registerRoutes(
 			return err
 		})
 	}
+	if migrated := store.TakeShieldAddonMigratedSites(); len(migrated) > 0 {
+		// Shield settings rewritten at startup: send them to the edges so the
+		// edge documents carry the explicit enabled / profile.
+		go func(siteIDs []int64) {
+			time.Sleep(5 * time.Second)
+			for _, siteID := range siteIDs {
+				pushCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				err := callL7UpdateShield(pushCtx, servers, sites, siteID, l7Deps)
+				cancel()
+				if err != nil {
+					log.Printf("[api] shield add-on migration: push site %d failed: %v", siteID, err)
+				} else {
+					log.Printf("[api] shield add-on migration: pushed site %d", siteID)
+				}
+			}
+		}(migrated)
+	}
 	mux.HandleFunc("/sites", sitesHandler(sites, servers, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, cacheRules, compressSettings, siteListeningPorts, originRoutes, certIssuer, dbConn))
 	siteCore := siteDetailHandler(sites, wafRules, servers, wafWhitelist, wafBlacklist, wafGeo, wafAntiCc, wafAntiHeader, wafInterval, wafSecond, wafResponse, wafUserAgent, upstreamServers, cacheRules, compressSettings, siteListeningPorts, originRoutes, certIssuer)
 	mux.HandleFunc("/sites/", restrictSiteDetail(sites, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

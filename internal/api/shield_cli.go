@@ -223,7 +223,7 @@ ready commands:
 		overviewLines := []string{
 			fmt.Sprintf("tier=%s attackMode=%s smartMode=%s", settings.Tier, settings.AttackMode, settings.SmartMode),
 			fmt.Sprintf("whitelistOnly=%v maintenance=%v scanTraps=%v", settings.WhitelistOnly, settings.MaintenanceMode, settings.ScanTrapEnabled),
-			fmt.Sprintf("service=%s apiLimit=%d/min concurrent ip/account=%d/%d", settings.ServiceType, settings.APILimitPerIPMinute, settings.ConcurrentStreamsIP, settings.ConcurrentStreamsUser),
+			shieldAddonStatusLine(settings),
 		}
 		site, _ := deps.sites.Get(r.Context(), siteID)
 		if site.Domain != "" {
@@ -411,6 +411,15 @@ func parseOnOff(v string) (bool, bool) {
 	}
 }
 
+func shieldAddonStatusLine(settings store.ShieldSettings) string {
+	if !settings.Enabled {
+		return "addon=off (general edge rules only)"
+	}
+	return fmt.Sprintf("addon=%s apiLimit=%d/min concurrent ip/account=%d/%d sharing=%v macScan=%v",
+		settings.Profile, settings.APILimitPerIPMinute, settings.ConcurrentStreamsIP, settings.ConcurrentStreamsUser,
+		settings.SharingEnabled, settings.MacScanEnabled)
+}
+
 func answerShieldQuestion(r *http.Request, siteID int64, question string, deps shieldCLIDeps) string {
 	q := strings.ToLower(strings.TrimSpace(question))
 	if q == "" {
@@ -420,17 +429,27 @@ func answerShieldQuestion(r *http.Request, siteID int64, question string, deps s
 
 	switch {
 	case strings.Contains(q, "attack"):
-		return fmt.Sprintf("Attack mode is currently %q. Auto turns on above %d requests/min or %.0f× your usual level. Always keeps stricter rules on. Off disables it. Change it in Protection or with CLI: attack-mode auto", settings.AttackMode, settings.AttackThresholdRPM, settings.AttackMultiple)
+		return fmt.Sprintf("This site's attack mode is saved as %q (auto: above %d requests/min or %.0f× your usual level). Flood detection itself runs per edge under Edge settings → L7 Guard; edges do not apply a per-site attack mode yet.", settings.AttackMode, settings.AttackThresholdRPM, settings.AttackMultiple)
+	case strings.Contains(q, "add-on") || strings.Contains(q, "addon") || strings.Contains(q, "xtream") || strings.Contains(q, "iptv") || strings.Contains(q, "profile"):
+		if !settings.Enabled {
+			return "The Proxy Shield add-on is off for this site, so only the WAF and its general edge rules apply. Turn it on under Proxy Shield → Setup and pick the Xtream / IPTV profile for an Xtream Codes or XUI panel."
+		}
+		return "The Proxy Shield add-on is on with the Xtream / IPTV profile: account sharing, user blocks, device-ID scans, stream and API limits run on the edge for this site."
+	case strings.Contains(q, "shar") && !settings.Enabled:
+		return "Sharing detection is part of the Proxy Shield add-on (Xtream / IPTV profile), which is off for this site."
 	case strings.Contains(q, "shar"):
 		return fmt.Sprintf("Sharing detection watches how many IPs/providers use one username in an hour. Alert at %d IPs / %d providers; close at %d / %d for %d hours. Reopen at most %d times before permanent close. I cannot reopen accounts — use the Sharing tab Open button.", settings.SharingAlertIPs, settings.SharingAlertProviders, settings.SharingCloseIPs, settings.SharingCloseProviders, settings.SharingCloseHours, settings.SharingMaxReopen)
 	case strings.Contains(q, "whitelist"):
-		return fmt.Sprintf("Whitelist-only is %v. When on, only listed IPs get in (edge apply later). Maintenance mode is %v.", settings.WhitelistOnly, settings.MaintenanceMode)
+		return fmt.Sprintf("Whitelist-only is %v. When on, only IPs on the WAF whitelist get in. Maintenance mode is %v. Both are under WAF → Access mode.", settings.WhitelistOnly, settings.MaintenanceMode)
 	case strings.Contains(q, "maintenance"):
 		return fmt.Sprintf("Maintenance mode is %v. Outside the whitelist, visitors would get a 503 with: %q", settings.MaintenanceMode, settings.MaintenanceMessage)
 	case strings.Contains(q, "dry") || strings.Contains(q, "filter"):
-		return "Request filters can match User-Agent, referrer, path, query, method, or empty UA. Dry-run logs a decision without blocking. Flip a filter to Enforce when you are ready. Edge still has to apply these."
+		return "Request filters (WAF → Edge rules) can match User-Agent, referrer, path, query, method, or empty UA. Dry-run logs a decision without blocking. Flip a filter to Enforce when you are ready."
 	case strings.Contains(q, "mac"):
-		return fmt.Sprintf("Device-ID (MAC) scan protection is %v. An IP trying more than %d device IDs in %ds is banned for %d minutes (when edge enforces it).", settings.MacScanEnabled, settings.MacScanLimit, settings.MacScanWindowS, settings.MacScanBanMin)
+		if !settings.Enabled {
+			return "Device-ID (MAC) scan protection is part of the Proxy Shield add-on (Xtream / IPTV profile), which is off for this site."
+		}
+		return fmt.Sprintf("Device-ID (MAC) scan protection is %v. An IP trying more than %d device IDs in %ds is banned for %d minutes.", settings.MacScanEnabled, settings.MacScanLimit, settings.MacScanWindowS, settings.MacScanBanMin)
 	case strings.Contains(q, "asn") || strings.Contains(q, "vpn") || strings.Contains(q, "tor"):
 		return fmt.Sprintf("Network type: block VPN=%v Tor=%v datacenter=%v. ASN allow=%v deny=%v. Country GEO still lives under Protect (WAF).", settings.BlockVPN, settings.BlockTor, settings.BlockDatacenter, settings.AsnAllow, settings.AsnDeny)
 	case strings.Contains(q, "plan") || strings.Contains(q, "limited") || strings.Contains(q, "full"):
@@ -438,7 +457,7 @@ func answerShieldQuestion(r *http.Request, siteID int64, question string, deps s
 	case strings.Contains(q, "cli") || strings.Contains(q, "command"):
 		return "Open the CLI tab and type help. Ready commands cover status, attack-mode, lists, and decisions. Every command is audited."
 	default:
-		return "I can explain Attack mode, sharing, whitelist-only, maintenance, filters/dry-run, device-ID scans, ASN/VPN, plans, and the CLI. Ask one of those — I never change settings."
+		return "I can explain the Proxy Shield add-on, Attack mode, sharing, whitelist-only, maintenance, filters/dry-run, device-ID scans, ASN/VPN, plans, and the CLI. Ask one of those — I never change settings."
 	}
 }
 

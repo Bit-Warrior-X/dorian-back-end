@@ -491,7 +491,9 @@ func evaluateShieldProtection(
 		})
 	}
 
-	if settings.APILimitPerIPMinute > 0 && in.RequestCount > 0 {
+	// The API limit is part of the Xtream profile: the edge applies it only when
+	// the Shield add-on is on, and only to Xtream API paths.
+	if settings.Enabled && settings.APILimitPerIPMinute > 0 && in.RequestCount > 0 && xtreamAPIPathRE.MatchString(path) {
 		window := in.WindowSeconds
 		if window <= 0 {
 			window = 60
@@ -759,6 +761,9 @@ func matchOp(op, expected, actual string) bool {
 		return strings.EqualFold(expected, actual)
 	}
 }
+
+// xtreamAPIPathRE mirrors API_PATH_RE in Athens' shield_xtream.lua.
+var xtreamAPIPathRE = regexp.MustCompile(`(?:^|/)(player_api\.php|get\.php|panel_api\.php|portal\.php|server/load\.php)(?:$|\?)`)
 
 func matchScanTrap(path string) bool {
 	clean := path
