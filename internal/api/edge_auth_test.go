@@ -60,7 +60,11 @@ func resetEdgeAuth(t *testing.T) {
 
 func assertSigned(t *testing.T, token string, got capturedEdgeRequest) {
 	t.Helper()
-	if err := verifyEdgeSignature(token, got.method, got.path, got.header, got.body, time.Now()); err != nil {
+	signed := got.path
+	if got.query != "" {
+		signed += "?" + got.query
+	}
+	if err := verifyEdgeSignature(token, got.method, signed, got.header, got.body, time.Now()); err != nil {
 		t.Fatalf("request to %s is not validly signed: %v", got.path, err)
 	}
 }

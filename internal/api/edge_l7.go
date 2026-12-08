@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -77,14 +78,38 @@ func edgeSignature(token, method, path, timestamp string, body []byte) string {
 	return edgeSignatureScheme + hex.EncodeToString(mac.Sum(nil))
 }
 
+// edgeSignatureNonceParam makes every signed request unique. Angelos keeps
+// each valid signature for its replay window and refuses the same one again,
+// and the signature only covers method, path, whole-second timestamp and
+// body: two identical pushes in one second (a double save, a quick retry
+// after a failed attempt) were refused as "replayed". Angelos checks the
+// signature against the path and against path?query, so signing the query
+// with a random nonce in it needs no edge change.
+const edgeSignatureNonceParam = "_sig_n"
+
 func signEdgeRequest(req *http.Request, token string, body []byte, now time.Time) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return
 	}
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err == nil {
+		query := req.URL.Query()
+		query.Set(edgeSignatureNonceParam, hex.EncodeToString(nonce[:]))
+		req.URL.RawQuery = query.Encode()
+	}
 	timestamp := strconv.FormatInt(now.Unix(), 10)
 	req.Header.Set(edgeTimestampHeader, timestamp)
-	req.Header.Set(edgeSignatureHeader, edgeSignature(token, req.Method, req.URL.Path, timestamp, body))
+	req.Header.Set(edgeSignatureHeader, edgeSignature(token, req.Method, edgeSignedPath(req.URL), timestamp, body))
+}
+
+// edgeSignedPath is what the signature covers: the path, plus "?query"
+// when there is one (Flask's request.full_path on the edge).
+func edgeSignedPath(u *url.URL) string {
+	if u.RawQuery == "" {
+		return u.Path
+	}
+	return u.Path + "?" + u.RawQuery
 }
 
 // verifyEdgeSignature is the check Angelos must perform; kept here as the
@@ -154,9 +179,16 @@ func verifyEdgeSignature(token, method, path string, header http.Header, body []
 	if skew > edgeSignatureMaxAge || skew < -edgeSignatureMaxAge {
 		return fmt.Errorf("timestamp outside allowed skew (%s)", skew.Round(time.Second))
 	}
-	expected := edgeSignature(strings.TrimSpace(token), method, path, timestamp, body)
-	if !hmac.Equal([]byte(expected), []byte(signature)) {
-		return errors.New("signature mismatch")
+	// Like Angelos: the signature may cover the path alone or path?query.
+	candidates := []string{path}
+	if base, _, found := strings.Cut(path, "?"); found {
+		candidates = append(candidates, base)
 	}
-	return nil
+	for _, candidate := range candidates {
+		expected := edgeSignature(strings.TrimSpace(token), method, candidate, timestamp, body)
+		if hmac.Equal([]byte(expected), []byte(signature)) {
+			return nil
+		}
+	}
+	return errors.New("signature mismatch")
 }
