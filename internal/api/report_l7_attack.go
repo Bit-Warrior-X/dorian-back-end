@@ -148,6 +148,13 @@ func reportL7AttackHandler(
 				return
 			}
 
+			switch data {
+			case "attack_start":
+				emitEdgeAttack(server, "L7", "start", reqID, occurredAt, l7AttackWebhookData(payload.Attack))
+			case "attack_stop":
+				emitEdgeAttack(server, "L7", "stop", reqID, occurredAt, l7AttackWebhookData(payload.Attack))
+			}
+
 			lastRecord = record
 			lastData = data
 			lastReqID = reqID

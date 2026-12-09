@@ -82,6 +82,8 @@ func classifyAuditRequest(method, path string) auditClassification {
 		return classifyEdgeAudit(method, segs)
 	case "sites":
 		return classifySiteAudit(method, segs)
+	case "webhooks":
+		return classifyWebhookAudit(method, segs)
 	case "waf-rules":
 		return classifyWafRuleAudit(method, segs)
 	case "settings":
@@ -530,4 +532,32 @@ func prefixSpace(value string) string {
 		return ""
 	}
 	return " " + value
+}
+
+// classifyWebhookAudit logs webhook changes without request bodies: URLs and
+// bot tokens are secrets.
+func classifyWebhookAudit(method string, segs []string) auditClassification {
+	class := auditClassification{ShouldLog: true, Category: "webhook", ResourceType: "webhook"}
+	if len(segs) == 1 && method == http.MethodPost {
+		class.Action, class.Summary = "create", "Create webhook"
+		return class
+	}
+	if len(segs) < 2 {
+		return auditClassification{}
+	}
+	class.ResourceID = parseAuditID(segs[1])
+	ref := "webhook #" + segs[1]
+	switch {
+	case len(segs) == 2 && method == http.MethodPut:
+		class.Action, class.Summary = "update", "Update "+ref
+	case len(segs) == 2 && method == http.MethodDelete:
+		class.Action, class.Summary = "delete", "Delete "+ref
+	case len(segs) == 3 && segs[2] == "test" && method == http.MethodPost:
+		class.Action, class.Summary = "operate", "Send a test event to "+ref
+	case len(segs) == 3 && segs[2] == "rotate-secret" && method == http.MethodPost:
+		class.Action, class.Summary = "operate", "Rotate the signing secret of "+ref
+	default:
+		return auditClassification{}
+	}
+	return class
 }

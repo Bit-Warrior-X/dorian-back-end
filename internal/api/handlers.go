@@ -995,6 +995,19 @@ func reportXdpHandler(
 				strings.EqualFold(payload.Data, "attack_start") {
 				go sampleAttackHostMetrics(server.ID, servers, hostSamples)
 			}
+			if inserted && strings.EqualFold(payload.Command, "report_attack") {
+				l4Data := map[string]any{}
+				if t := strings.TrimSpace(payload.AttackType); t != "" {
+					l4Data["attackType"] = t
+					l4Data["detail"] = "Type: " + t + "."
+				}
+				switch strings.ToLower(strings.TrimSpace(payload.Data)) {
+				case "attack_start":
+					emitEdgeAttack(server, "L4", "start", payload.ReqID.String(), occurredAt, l4Data)
+				case "attack_stop":
+					emitEdgeAttack(server, "L4", "stop", payload.ReqID.String(), occurredAt, l4Data)
+				}
+			}
 		}
 
 		w.WriteHeader(http.StatusNoContent)
