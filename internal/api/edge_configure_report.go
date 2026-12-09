@@ -81,7 +81,7 @@ func parseEdgeFeedTime(raw string) *time.Time {
 		t := time.Unix(secs, 0).UTC()
 		return &t
 	}
-	if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 {
+	if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 && f < 1e12 {
 		t := time.Unix(int64(f), 0).UTC()
 		return &t
 	}

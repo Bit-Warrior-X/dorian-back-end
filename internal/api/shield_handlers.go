@@ -373,7 +373,9 @@ func badIPChip(statuses []store.ShieldFeedStatus) store.ShieldLayerChip {
 		if s.Feeds["tor"] > tor {
 			tor = s.Feeds["tor"]
 		}
-		if s.UpdatedAt != nil && (newest == nil || s.UpdatedAt.After(*newest)) {
+		// Freshness counts only edges whose lists are good: an ok edge whose
+		// sync died must not hide behind a fresh failing one.
+		if s.OK && s.UpdatedAt != nil && (newest == nil || s.UpdatedAt.After(*newest)) {
 			newest = s.UpdatedAt
 		}
 	}

@@ -45,6 +45,9 @@ func TestParseEdgeFeedTime(t *testing.T) {
 		"0":                    false,
 		"-5":                   false,
 		"junk":                 false,
+		"Inf":                  false,
+		"+Inf":                 false,
+		"NaN":                  false,
 		"1765274400":           true,
 		"1765274400.25":        true,
 		"2026-11-26T08:00:00Z": true,
@@ -80,5 +83,19 @@ func TestBadIPChipTorAndStale(t *testing.T) {
 	})
 	if chip.State != "ok" {
 		t.Fatalf("mixed chip: %+v", chip)
+	}
+}
+
+// An ok edge whose sync stopped is stale even when a failing edge synced
+// recently.
+func TestBadIPChipStaleOKEdgeWithFreshFailingEdge(t *testing.T) {
+	old := time.Now().Add(-5 * time.Hour)
+	fresh := time.Now().Add(-10 * time.Minute)
+	chip := badIPChip([]store.ShieldFeedStatus{
+		{ServerID: 1, OK: true, TotalCIDRs: 4810, UpdatedAt: &old},
+		{ServerID: 2, OK: false, UpdatedAt: &fresh},
+	})
+	if chip.State != "warn" || !strings.Contains(chip.Detail, "last sync") {
+		t.Fatalf("chip: %+v", chip)
 	}
 }
