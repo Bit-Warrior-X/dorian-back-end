@@ -32,12 +32,65 @@ type edgeConfigureReportPayload struct {
 	ShieldFeeds             *edgeShieldFeedsReport `json:"shield_feeds"`
 }
 
-// edgeShieldFeedsReport is Spamhaus/FireHOL sync health from the edge.
+// edgeShieldFeedsReport is the shared feeds' sync health from the edge
+// (Angelos shield:feeds:health). Angelos sends one object per feed
+// ("spamhaus", "firehol", "tor": {ok, count, error}) and updated_at as epoch
+// seconds; a "feeds" name→count map is accepted too.
 type edgeShieldFeedsReport struct {
-	OK         bool                       `json:"ok"`
-	TotalCIDRs flexibleInt64              `json:"total_cidrs"`
-	UpdatedAt  flexibleString             `json:"updated_at"`
-	Feeds      map[string]flexibleInt64   `json:"feeds"`
+	OK         bool                     `json:"ok"`
+	TotalCIDRs flexibleInt64            `json:"total_cidrs"`
+	UpdatedAt  flexibleString           `json:"updated_at"`
+	Feeds      map[string]flexibleInt64 `json:"feeds"`
+	Spamhaus   *edgeFeedHealth          `json:"spamhaus"`
+	Firehol    *edgeFeedHealth          `json:"firehol"`
+	Tor        *edgeFeedHealth          `json:"tor"`
+}
+
+type edgeFeedHealth struct {
+	OK    bool          `json:"ok"`
+	Count flexibleInt64 `json:"count"`
+}
+
+// counts merges the feeds map and the per-feed objects. A feed whose last
+// fetch failed is left out (the edge keeps its previous list, but the panel
+// should not show it as fresh).
+func (r *edgeShieldFeedsReport) counts() map[string]int {
+	out := make(map[string]int, len(r.Feeds)+3)
+	for name, count := range r.Feeds {
+		out[name] = int(count.Int64())
+	}
+	for name, h := range map[string]*edgeFeedHealth{"spamhaus": r.Spamhaus, "firehol": r.Firehol, "tor": r.Tor} {
+		if h != nil && h.OK {
+			out[name] = int(h.Count.Int64())
+		}
+	}
+	return out
+}
+
+// parseEdgeFeedTime reads updated_at as epoch seconds, RFC 3339 or
+// "YYYY-MM-DD hh:mm:ss" (UTC). Zero or unparseable → nil.
+func parseEdgeFeedTime(raw string) *time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return nil
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return nil
+		}
+		t := time.Unix(secs, 0).UTC()
+		return &t
+	}
+	if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 {
+		t := time.Unix(int64(f), 0).UTC()
+		return &t
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return &t
+		}
+	}
+	return nil
 }
 
 type edgeL4WhitelistEntry struct {
@@ -414,22 +467,12 @@ func reportEdgeConfigureHandler(
 		}
 
 		if shieldFeeds != nil && payload.ShieldFeeds != nil {
-			feedMap := make(map[string]int, len(payload.ShieldFeeds.Feeds))
-			for name, count := range payload.ShieldFeeds.Feeds {
-				feedMap[name] = int(count.Int64())
-			}
 			status := store.ShieldFeedStatus{
 				ServerID:   server.ID,
 				OK:         payload.ShieldFeeds.OK,
 				TotalCIDRs: int(payload.ShieldFeeds.TotalCIDRs.Int64()),
-				Feeds:      feedMap,
-			}
-			if raw := strings.TrimSpace(payload.ShieldFeeds.UpdatedAt.String()); raw != "" {
-				if t, err := time.Parse(time.RFC3339, raw); err == nil {
-					status.UpdatedAt = &t
-				} else if t, err := time.Parse("2006-01-02 15:04:05", raw); err == nil {
-					status.UpdatedAt = &t
-				}
+				Feeds:      payload.ShieldFeeds.counts(),
+				UpdatedAt:  parseEdgeFeedTime(payload.ShieldFeeds.UpdatedAt.String()),
 			}
 			if err := shieldFeeds.Upsert(r.Context(), server.ID, status); err != nil {
 				log.Printf("[api] report_edge_configure serverID=%d shield_feeds upsert failed: %v", server.ID, err)
