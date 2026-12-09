@@ -540,7 +540,7 @@ func evaluateShieldProtection(
 	}
 
 	if settings.AttackMode == "always" {
-		*notes = appendUniqueNote(*notes, "Attack mode is Always — stricter Shield blocking may apply beyond URL rules.")
+		*notes = appendUniqueNote(*notes, "Attack mode is Always — an IP that has not had a successful answer from this site yet may send 60 requests per 10 s; more are refused.")
 	}
 
 	out.Verdict = verdictFromMatches(out.Matches, "allow")
