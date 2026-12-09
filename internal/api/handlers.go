@@ -4331,6 +4331,11 @@ func performServerLicenseReissue(ctx context.Context, cfg config.Config, servers
 	outView = applyRuntimeStatusesToView(outView, runtimeStatuses)
 	if err := pushLicenseBundleToEdge(ctx, outView, deployResp); err != nil {
 		log.Printf("[api] license reissue server=%d: /API/license/deploy warning: %v", serverID, err)
+	} else {
+		// The new bundle carries a new signing key: re-sign the edge's site licenses.
+		for _, warning := range resendSiteLicensesOnEdge(ctx, outView) {
+			log.Printf("[api] license reissue server=%d: site license resend: %s", serverID, warning)
+		}
 	}
 	log.Printf("[api] license reissue server=%d: success license=%q version=%q service_status=%q", serverID, outView.License, outView.Version, outView.ServiceStatus)
 	return outView, nil
