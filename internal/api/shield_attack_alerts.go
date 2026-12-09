@@ -29,7 +29,7 @@ func newAttackStateAlerts(db *sql.DB, sites store.SiteStore) *attackStateAlerts 
 	if db == nil {
 		return nil
 	}
-	return &attackStateAlerts{db: db, notifications: store.NewNotificationStore(db), sites: sites}
+	return &attackStateAlerts{db: db, notifications: withWebhookNotifications(store.NewNotificationStore(db)), sites: sites}
 }
 
 // attackStatePhase returns "armed", "peak" or "ended" from a decision detail.

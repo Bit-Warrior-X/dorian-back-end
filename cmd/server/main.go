@@ -188,6 +188,12 @@ func main() {
 		applog.Errorf("api", "startup_failed", map[string]any{"step": "panel_notifications_schema", "error": err.Error()})
 		os.Exit(1)
 	}
+	webhookStore := store.NewWebhookStore(connection, secrets)
+	if err := webhookStore.EnsureSchema(ctx); err != nil {
+		applog.Errorf("api", "startup_failed", map[string]any{"step": "webhooks_schema", "error": err.Error()})
+		os.Exit(1)
+	}
+	api.ConfigureWebhooks(ctx, webhookStore, connection)
 	authSessionStore := store.NewAuthSessionStore(connection)
 	panelSettingsStore := store.NewPanelSettingsStore(connection)
 	userTokenStore := store.NewUserTokenStore(connection)
