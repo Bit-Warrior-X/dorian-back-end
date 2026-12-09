@@ -88,9 +88,22 @@ type statusRecorder struct {
 // disconnected (its context is cancelled). Errors written then are not
 // failures of the panel: the browser left, and the query was cancelled.
 func clientGone(w http.ResponseWriter) bool {
-	rec, ok := w.(*statusRecorder)
-	return ok && rec.ctx != nil && rec.ctx.Err() != nil
+	// Inner middleware (audit) wraps the recorder again: unwrap down to it.
+	for i := 0; i < 8 && w != nil; i++ {
+		if rec, ok := w.(*statusRecorder); ok {
+			return rec.ctx != nil && rec.ctx.Err() != nil
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+	return false
 }
+
+// Unwrap returns the wrapped writer (http.ResponseController convention).
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 func (s *statusRecorder) WriteHeader(code int) {
 	if s.status == 0 {

@@ -99,3 +99,21 @@ func TestWriteErrorWithoutRecorder(t *testing.T) {
 		t.Fatalf("%v", lines)
 	}
 }
+
+// Mutating requests go through the audit middleware, which wraps the
+// recorder again; clientGone must still see the cancelled request.
+func TestClientGoneThroughAuditRecorder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec := &statusRecorder{ResponseWriter: httptest.NewRecorder(), ctx: ctx}
+	if !clientGone(&auditRecorder{ResponseWriter: rec}) {
+		t.Fatal("audit-wrapped recorder: client gone not seen")
+	}
+	live := &statusRecorder{ResponseWriter: httptest.NewRecorder(), ctx: context.Background()}
+	if clientGone(&auditRecorder{ResponseWriter: live}) {
+		t.Fatal("live request reported gone")
+	}
+	if clientGone(httptest.NewRecorder()) {
+		t.Fatal("plain writer reported gone")
+	}
+}

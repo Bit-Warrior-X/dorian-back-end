@@ -265,6 +265,10 @@ type auditRecorder struct {
 	body   bytes.Buffer
 }
 
+// Unwrap returns the wrapped writer (http.ResponseController convention; also
+// lets clientGone find the request-logging recorder underneath).
+func (a *auditRecorder) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+
 func (a *auditRecorder) WriteHeader(code int) {
 	if a.status == 0 {
 		a.status = code
