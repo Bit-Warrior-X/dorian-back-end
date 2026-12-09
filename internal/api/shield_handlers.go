@@ -1,11 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"vue-project-backend/internal/store"
 )
@@ -63,7 +66,7 @@ func tryHandleSiteShield(
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return true
 		}
-		handleShieldOverview(w, r, siteID, sites, servers, shield, l7Guard, feeds)
+		handleShieldOverview(w, r, siteID, sites, servers, shield, decisions, feeds)
 		return true
 	}
 
@@ -251,7 +254,7 @@ func handleShieldOverview(
 	sites store.SiteStore,
 	servers store.ServerStore,
 	shield store.ShieldSettingsStore,
-	l7Guard store.L7GuardStore,
+	decisions store.ShieldDecisionStore,
 	feeds store.ShieldFeedStore,
 ) {
 	site, err := sites.Get(r.Context(), siteID)
@@ -270,12 +273,14 @@ func handleShieldOverview(
 	}
 
 	edges := make([]store.ShieldEdgeBrief, 0, len(site.ServerIDs))
+	edgeNames := map[int64]string{}
 	anyL4Running := false
 	anyL7Running := false
 	for _, edgeID := range site.ServerIDs {
 		brief := store.ShieldEdgeBrief{ID: edgeID, Name: "Edge"}
 		if edge, err := servers.GetView(r.Context(), edgeID); err == nil {
 			brief.Name = edge.Name
+			edgeNames[edgeID] = edge.Name
 			brief.L4Status = edge.L4Status
 			brief.L7Status = edge.L7Status
 			if isRuntimeUp(edge.L4Status) {
@@ -298,7 +303,7 @@ func handleShieldOverview(
 		badIPChip(feedStatuses),
 		rateLimitChip(settings),
 		scanChip(settings),
-		attackModeChip(settings, anyL7Running),
+		withAttackArmed(attackModeChip(settings, anyL7Running), settings, siteAttackArmed(r.Context(), decisions, siteID, edgeNames, time.Now())),
 		sharingChip(settings),
 	}
 	if settings.Enabled {
@@ -463,6 +468,89 @@ func attackModeChip(settings store.ShieldSettings, l7Up bool) store.ShieldLayerC
 		chip.State = "warn"
 		chip.Detail += " · no L7 edge running"
 	}
+	return chip
+}
+
+// armedAttack is the per-site Attack mode state the edges last reported.
+type armedAttack struct {
+	Since time.Time
+	Edges []string
+}
+
+// attackArmedFresh bounds how long an "armed" or "peak" report without a
+// later "ended" counts: an edge that restarts mid-attack loses its state and
+// never reports the end, and peaks are only reported when the rate grows.
+const attackArmedFresh = 3 * time.Hour
+
+// siteAttackArmed reads the latest attack_state decision of each edge of the
+// site; the site is armed on the edges whose latest report is armed or peak.
+func siteAttackArmed(ctx context.Context, decisions store.ShieldDecisionStore, siteID int64, edgeNames map[int64]string, now time.Time) *armedAttack {
+	if decisions == nil {
+		return nil
+	}
+	rows, err := decisions.List(ctx, siteID, store.ShieldDecisionFilter{
+		Decision: shieldDecisionAttackState,
+		Hours:    int(attackArmedFresh / time.Hour),
+		Limit:    200,
+	})
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	// rows are newest first; the first row of an edge is its latest state,
+	// and for an armed edge the armed report is the oldest of its run.
+	latest := map[int64]string{}
+	start := map[int64]time.Time{}
+	open := map[int64]bool{}
+	for _, row := range rows {
+		phase := attackStatePhase(row.Detail)
+		if _, seen := latest[row.ServerID]; !seen {
+			latest[row.ServerID] = phase
+			open[row.ServerID] = phase == "armed" || phase == "peak"
+		}
+		if open[row.ServerID] {
+			if phase == "ended" {
+				open[row.ServerID] = false
+				continue
+			}
+			if phase == "armed" {
+				// Start of the current run; older rows belong to earlier runs.
+				start[row.ServerID] = row.CreatedAt
+				open[row.ServerID] = false
+			}
+		}
+	}
+	out := &armedAttack{}
+	for serverID, phase := range latest {
+		if phase != "armed" && phase != "peak" {
+			continue
+		}
+		since, ok := start[serverID]
+		if !ok || now.Sub(since) > attackArmedFresh {
+			continue
+		}
+		if out.Since.IsZero() || since.Before(out.Since) {
+			out.Since = since
+		}
+		name := edgeNames[serverID]
+		if name == "" {
+			name = fmt.Sprintf("edge %d", serverID)
+		}
+		out.Edges = append(out.Edges, name)
+	}
+	if len(out.Edges) == 0 {
+		return nil
+	}
+	sort.Strings(out.Edges)
+	return out
+}
+
+// withAttackArmed marks the Attack mode chip while edges report the site armed.
+func withAttackArmed(chip store.ShieldLayerChip, settings store.ShieldSettings, armed *armedAttack) store.ShieldLayerChip {
+	if armed == nil || settings.AttackMode == store.ShieldAttackModeOff {
+		return chip
+	}
+	chip.State = "warn"
+	chip.Detail = fmt.Sprintf("Armed now · since %s UTC on %s", armed.Since.UTC().Format("15:04"), strings.Join(armed.Edges, ", "))
 	return chip
 }
 
