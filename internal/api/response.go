@@ -35,15 +35,23 @@ func writeErrorResponse(w http.ResponseWriter, status int, payload errorResponse
 	if status >= 500 {
 		level = "error"
 	}
-	applog.Event(level, "api", "http_error_response", map[string]any{
+	gone := clientGone(w)
+	fields := map[string]any{
 		"status":       status,
 		"message":      oneLineLogPreview(payload.Message, 240),
 		"script_error": oneLineLogPreview(payload.ScriptError, 240),
 		"req_id":       payload.ReqID,
 		"op":           payload.Op,
-	})
+	}
+	if gone {
+		// The client left mid-request (its queries were cancelled): not an
+		// error of the panel, and nobody reads this response.
+		level = "info"
+		fields["client_gone"] = true
+	}
+	applog.Event(level, "api", "http_error_response", fields)
 	// Keep std log bridge for older greps during transition.
-	if status >= 500 {
+	if status >= 500 && !gone {
 		log.Printf("[api] error response status=%d message=%s", status, oneLineLogPreview(payload.Message, 240))
 	}
 	writeJSON(w, status, payload)
