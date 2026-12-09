@@ -111,6 +111,7 @@ func NewRouter(
 	startAttackArchiveBackfill(ctx, servers, securityEvents, l7Attacks)
 	viewerOwnedSiteIDs = orders.OwnedSiteIDs
 	panelOrderStore = orders
+	panelSiteStore = sites
 	panelDeployLicenseBaseURL = strings.TrimSpace(cfg.DeployLicenseBaseURL)
 	panelLicenseServerAPIKey = strings.TrimSpace(cfg.LicenseServerAPIKey)
 

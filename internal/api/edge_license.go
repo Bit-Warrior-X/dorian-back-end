@@ -537,6 +537,10 @@ func licenseServerUnavailableError(err error) error {
 // before config (PANEL_EDGE_LICENSE_INTEGRATION §3.3 / §4).
 var panelOrderStore store.OrderStore
 
+// panelSiteStore is set by NewRouter so an edge license reissue can re-send the
+// licenses of the sites that edge hosts.
+var panelSiteStore store.SiteStore
+
 // panelDeployLicenseBaseURL is set by NewRouter for mint_site_entitlement.
 var panelDeployLicenseBaseURL string
 
@@ -711,6 +715,36 @@ func deleteSiteLicenseOnAssignedEdges(ctx context.Context, servers store.ServerS
 		}
 		if err := deleteEdgeSiteLicense(ctx, server, siteID); err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s: %v", edgeLabel(server.Name, server.ID), err))
+		}
+	}
+	return warnings
+}
+
+// resendSiteLicensesOnEdge mints and installs again the license of every
+// licensed site the edge hosts. An edge license renewal or upgrade gives the
+// edge a new signing key, and Angelos accepts site tokens signed with the
+// previous key only for a grace period (PREV_PUBKEY_GRACE_DAYS), so the sites
+// need tokens signed with the new key. Returns one warning per failed site.
+func resendSiteLicensesOnEdge(ctx context.Context, server store.ServerView) []string {
+	if panelSiteStore == nil || panelOrderStore == nil || server.ID <= 0 {
+		return nil
+	}
+	sites, err := panelSiteStore.List(ctx)
+	if err != nil {
+		return []string{fmt.Sprintf("list sites: %v", err)}
+	}
+	warnings := make([]string, 0)
+	for _, site := range sites {
+		if !containsID(site.ServerIDs, server.ID) {
+			continue
+		}
+		license, ok := lookupInstallableSiteLicense(ctx, site.ID)
+		if !ok {
+			continue
+		}
+		err := installEdgeSiteLicense(ctx, server, site.ID, license.Kind, siteLicenseFileState(license.Status), license.CurrentPeriodEnd, "")
+		if err != nil && !edgeLicenseAPIUnsupported(err) {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", site.Domain, err))
 		}
 	}
 	return warnings
