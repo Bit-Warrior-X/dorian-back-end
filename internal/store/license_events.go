@@ -216,6 +216,14 @@ func orderTouchesTarget(order Order, scope string, targetID int64, licenseIDs ma
 			return true
 		}
 	}
+	if scope == LicenseScopeShield {
+		for _, id := range order.Details.ShieldSiteIDs {
+			if id == targetID {
+				return true
+			}
+		}
+		return false
+	}
 	if scope == LicenseScopeSite {
 		for _, site := range order.Details.Sites {
 			if site.SiteID == targetID {

@@ -65,11 +65,7 @@ func (svc *orderService) handleLicenseCancel(w http.ResponseWriter, r *http.Requ
 		svc.recordLicenseEvent(r.Context(), saved, store.LicenseEventCancelled,
 			licenseEventTitle(store.LicenseEventCancelled, name),
 			"License ended immediately. Place a new order to protect it again.")
-		if saved.Scope == store.LicenseScopeSite {
-			if err := svc.removeSiteTrafficAfterLicenseEnd(r.Context(), saved.TargetID); err != nil {
-				log.Printf("[api] orders: site %d cancel cleanup: %v", saved.TargetID, err)
-			}
-		}
+		svc.applyLicenseEnd(r.Context(), saved)
 	} else {
 		svc.notifyLicenseCancelScheduled(r.Context(), saved)
 		svc.recordLicenseEvent(r.Context(), saved, store.LicenseEventCancelScheduled,
@@ -77,6 +73,66 @@ func (svc *orderService) handleLicenseCancel(w http.ResponseWriter, r *http.Requ
 			fmt.Sprintf("Active until %s, then ends. You can undo this before then.", saved.CurrentPeriodEnd.UTC().Format("2 Jan 2006")))
 	}
 	writeJSON(w, http.StatusOK, saved)
+}
+
+// applyLicenseEnd takes away what an ended (expired or cancelled) license paid for.
+// A site loses its traffic and its Proxy Shield add-on; a Shield add-on turns
+// Shield off for its site, which keeps being served.
+func (svc *orderService) applyLicenseEnd(ctx context.Context, license store.License) {
+	switch license.Scope {
+	case store.LicenseScopeSite:
+		if err := svc.removeSiteTrafficAfterLicenseEnd(ctx, license.TargetID); err != nil {
+			log.Printf("[api] orders: site %d traffic cleanup: %v", license.TargetID, err)
+		}
+		svc.endShieldWithSite(ctx, license.TargetID)
+	case store.LicenseScopeShield:
+		if err := svc.disableShieldAfterLicenseEnd(ctx, license.TargetID); err != nil {
+			log.Printf("[api] orders: site %d shield disable: %v", license.TargetID, err)
+		}
+	}
+}
+
+// endShieldWithSite cancels a site's Shield add-on when the site license ends,
+// so it is not renewed on its own.
+func (svc *orderService) endShieldWithSite(ctx context.Context, siteID int64) {
+	license, err := svc.orders.LicenseFor(ctx, store.LicenseScopeShield, siteID)
+	if err != nil || license.Status == store.LicenseStatusCancelled || license.Status == store.LicenseStatusExpired {
+		return
+	}
+	license.Status = store.LicenseStatusCancelled
+	saved, err := svc.orders.SaveLicense(ctx, license)
+	if err != nil {
+		log.Printf("[api] orders: site %d shield license end: %v", siteID, err)
+		return
+	}
+	name := firstNonEmpty(saved.TargetName, fmt.Sprintf("site #%d", siteID))
+	svc.recordLicenseEvent(ctx, saved, store.LicenseEventCancelled,
+		licenseEventTitle(store.LicenseEventCancelled, "Proxy Shield on "+name),
+		"Ended with the site license.")
+	if err := svc.disableShieldAfterLicenseEnd(ctx, siteID); err != nil {
+		log.Printf("[api] orders: site %d shield disable: %v", siteID, err)
+	}
+}
+
+// disableShieldAfterLicenseEnd turns Proxy Shield off for a site and pushes
+// that to its edges. The rest of the Shield settings are kept for a re-order.
+func (svc *orderService) disableShieldAfterLicenseEnd(ctx context.Context, siteID int64) error {
+	shield := svc.l7Deps.shieldSettings
+	if shield == nil || siteID <= 0 {
+		return nil
+	}
+	settings, err := shield.Get(ctx, siteID)
+	if err != nil {
+		return err
+	}
+	if !settings.Enabled {
+		return nil
+	}
+	settings.Enabled = false
+	if _, err := shield.Upsert(ctx, siteID, settings); err != nil {
+		return err
+	}
+	return callL7UpdateShield(ctx, svc.servers, svc.sites, siteID, svc.l7Deps)
 }
 
 // removeSiteTrafficAfterLicenseEnd drops sites/<id>.dlic, deletes L7 Redis config on

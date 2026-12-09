@@ -64,6 +64,8 @@ func catalogCodesForLicense(kind string, edgeHasL7 bool) []string {
 		return []string{store.CatalogEdgeL7, store.CatalogL4Addon}
 	case store.LicenseKindSitePlatform:
 		return []string{store.CatalogSitePlatform}
+	case store.LicenseKindShield:
+		return []string{store.CatalogShieldAddon}
 	default:
 		return []string{store.CatalogSiteOwn}
 	}
@@ -178,6 +180,7 @@ func priceOrder(order *store.Order, catalog []store.CatalogItem, renewals []stor
 		}
 	}
 	b.add(store.CatalogL4Addon, len(order.Details.UpgradeServerIDs))
+	b.add(store.CatalogShieldAddon, len(order.Details.ShieldSiteIDs))
 	for _, site := range order.Details.Sites {
 		if site.Placement == "platform" {
 			b.add(store.CatalogSitePlatform, 1)
@@ -280,6 +283,10 @@ func normalizeOrderDetails(purpose string, details store.OrderDetails) store.Ord
 	details.Edges = edges
 	details.Sites = sites
 	details.UpgradeServerIDs = uniquePositiveIDs(details.UpgradeServerIDs)
+	details.ShieldSiteIDs = uniquePositiveIDs(details.ShieldSiteIDs)
+	if purpose != store.OrderPurposeAddon {
+		details.ShieldSiteIDs = nil
+	}
 	details.RenewLicenseIDs = uniquePositiveIDs(details.RenewLicenseIDs)
 	details.PlatformServerIDs = uniquePositiveIDs(details.PlatformServerIDs)
 	needsPlatform := false
@@ -343,6 +350,12 @@ func uniquePositiveIDs(ids []int64) []int64 {
 type orderOwnership struct {
 	l7ServerIDs map[int64]bool // own edges that can host sites (L7 / Unified)
 	upgradeable map[int64]bool // own L7 edges that can take the L4 add-on
+	// shieldable are own sites with a current site license and no current
+	// Proxy Shield add-on.
+	shieldable map[int64]bool
+	// sitePeriod is the billing period of each licensed site; the Shield
+	// add-on renews with the site, so it must be bought in the same period.
+	sitePeriod map[int64]string
 }
 
 // validateOrderForSubmit enforces the per-purpose rules before an order is priced and locked.
@@ -366,8 +379,8 @@ func validateOrderForSubmit(order store.Order, own orderOwnership, existingDomai
 			return fmt.Errorf("add at least one site")
 		}
 	case store.OrderPurposeAddon:
-		if edgeCount == 0 && siteCount == 0 && len(d.UpgradeServerIDs) == 0 {
-			return fmt.Errorf("add an edge, a site, or an L4 upgrade")
+		if edgeCount == 0 && siteCount == 0 && len(d.UpgradeServerIDs) == 0 && len(d.ShieldSiteIDs) == 0 {
+			return fmt.Errorf("add an edge, a site, an L4 upgrade, or the Proxy Shield add-on")
 		}
 	case store.OrderPurposeRenewal:
 		if len(d.RenewLicenseIDs) == 0 {
@@ -470,6 +483,14 @@ func validateOrderForSubmit(order store.Order, own orderOwnership, existingDomai
 	for _, id := range d.UpgradeServerIDs {
 		if !own.upgradeable[id] {
 			return fmt.Errorf("edge #%d cannot take the L4 add-on (it must be your L7 edge)", id)
+		}
+	}
+	for _, id := range d.ShieldSiteIDs {
+		if !own.shieldable[id] {
+			return fmt.Errorf("site #%d cannot take the Proxy Shield add-on (it must be your licensed site without the add-on)", id)
+		}
+		if p := own.sitePeriod[id]; p != "" && p != order.Period {
+			return fmt.Errorf("site #%d is billed %sly: order the Proxy Shield add-on with the same billing period", id, p)
 		}
 	}
 	return nil

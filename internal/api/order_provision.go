@@ -182,6 +182,33 @@ func (svc *orderService) provision(ctx context.Context, orderID int64) error {
 		}
 	}
 
+	for _, siteID := range order.Details.ShieldSiteIDs {
+		if containsID(order.Details.ShieldDone, siteID) {
+			continue
+		}
+		// The Shield add-on ends and renews with its site's license.
+		siteLic, err := svc.orders.LicenseFor(ctx, store.LicenseScopeSite, siteID)
+		if err != nil {
+			return fmt.Errorf("Proxy Shield for site #%d: %w", siteID, err)
+		}
+		end := siteLic.CurrentPeriodEnd
+		if end.Before(time.Now()) {
+			end = periodEnd
+		}
+		saved, err := svc.orders.SaveLicense(ctx, store.License{
+			UserID: order.UserID, OrderID: &order.ID, Scope: store.LicenseScopeShield, TargetID: siteID,
+			Kind: store.LicenseKindShield, Period: siteLic.Period, Status: store.LicenseStatusActive, CurrentPeriodEnd: end,
+		})
+		if err != nil {
+			return err
+		}
+		svc.recordSiteOrEdgeLicenseActivation(ctx, saved, order, "")
+		order.Details.ShieldDone = append(order.Details.ShieldDone, siteID)
+		if err := svc.orders.Save(ctx, order); err != nil {
+			return err
+		}
+	}
+
 	ownEdgeIDs := make([]int64, 0, len(order.Details.Edges))
 	for _, edge := range order.Details.Edges {
 		if edge.L7 && edge.ServerID > 0 {

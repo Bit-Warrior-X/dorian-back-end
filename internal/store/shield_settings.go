@@ -129,6 +129,17 @@ type ShieldOverview struct {
 	Layers   []ShieldLayerChip `json:"layers"`
 	Edges    []ShieldEdgeBrief `json:"edges"`
 	Notes    []string          `json:"notes,omitempty"`
+	// Addon is the site's Proxy Shield add-on license, when the panel bills it.
+	Addon *ShieldAddonState `json:"addon,omitempty"`
+}
+
+// ShieldAddonState tells the UI whether Shield may be turned on for a site.
+type ShieldAddonState struct {
+	Licensed  bool       `json:"licensed"`
+	LicenseID int64      `json:"licenseId,omitempty"`
+	Status    string     `json:"status,omitempty"`
+	Period    string     `json:"period,omitempty"`
+	EndsAt    *time.Time `json:"endsAt,omitempty"`
 }
 
 // ShieldEdgeBrief summarizes assigned edges for Overview.

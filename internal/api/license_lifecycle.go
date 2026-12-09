@@ -75,12 +75,9 @@ func (svc *orderService) runLicenseLifecycle(ctx context.Context, now time.Time)
 					"License past due: "+name,
 					fmt.Sprintf("Renew before %s to avoid lock.", license.CurrentPeriodEnd.Add(pastDueGrace).Format("2 Jan 2006")))
 			}
-			// After grace / cancel: remove site entitlement and L7 traffic config.
-			if license.Scope == store.LicenseScopeSite &&
-				(next == store.LicenseStatusExpired || next == store.LicenseStatusCancelled) {
-				if err := svc.removeSiteTrafficAfterLicenseEnd(ctx, license.TargetID); err != nil {
-					log.Printf("[api] license lifecycle: site %d traffic cleanup: %v", license.TargetID, err)
-				}
+			// After grace / cancel: take away what the license paid for.
+			if next == store.LicenseStatusExpired || next == store.LicenseStatusCancelled {
+				svc.applyLicenseEnd(ctx, license)
 			}
 		}
 		if license.CancelAtEnd || license.Status == store.LicenseStatusCancelled {
@@ -131,16 +128,24 @@ func (svc *orderService) notifyLicenseStatus(ctx context.Context, license store.
 		body = fmt.Sprintf("Protection keeps running. Pay the renewal before %s to avoid config lock.", license.CurrentPeriodEnd.Add(pastDueGrace).Format("2 Jan 2006"))
 	case store.LicenseStatusCancelled:
 		title = fmt.Sprintf("License ended: %s", name)
-		if license.Scope == store.LicenseScopeSite {
+		switch license.Scope {
+		case store.LicenseScopeSite:
 			body = "The site license was cancelled. The site was removed from its edges and is no longer served. Place a new order to protect it again."
-		} else {
+		case store.LicenseScopeShield:
+			title = fmt.Sprintf("Proxy Shield ended: %s", name)
+			body = "The Proxy Shield add-on was cancelled and Shield was turned off. The site itself is still served. Order the add-on again to turn Shield back on."
+		default:
 			body = "The license was cancelled. Protection keeps its last configuration, but changes are locked. Place a new order to protect it again."
 		}
 	case store.LicenseStatusExpired:
 		title = fmt.Sprintf("License expired: %s", name)
-		if license.Scope == store.LicenseScopeSite {
+		switch license.Scope {
+		case store.LicenseScopeSite:
 			body = "The site license expired. The site was removed from its edges and is no longer served until renewed."
-		} else {
+		case store.LicenseScopeShield:
+			title = fmt.Sprintf("Proxy Shield expired: %s", name)
+			body = "The Proxy Shield add-on expired and Shield was turned off. The site itself is still served. Renew the add-on to turn Shield back on."
+		default:
 			body = "Traffic is still protected with the last configuration, but changes are locked until the license is renewed."
 		}
 		severity = "critical"
