@@ -13,7 +13,10 @@ func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_MYSQL_DSN")
 	if dsn == "" {
-		dsn = "dorian:StrongPassword123!@tcp(127.0.0.1:3306)/cdnproxy?parseTime=true"
+		dsn = os.Getenv("DORIAN_TEST_MYSQL_DSN")
+	}
+	if dsn == "" {
+		t.Skip("set TEST_MYSQL_DSN or DORIAN_TEST_MYSQL_DSN to a test database")
 	}
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
