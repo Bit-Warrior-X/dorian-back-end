@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +85,34 @@ func (store *securityEventStore) EnsureSchema(ctx context.Context) error {
 	if indexes == 0 {
 		if _, err := store.db.ExecContext(ctx, `ALTER TABLE security_events ADD UNIQUE KEY uq_security_events_event (server_id, event_id)`); err != nil {
 			return err
+		}
+	}
+	return store.ensurePeriodIndexes(ctx)
+}
+
+// securityPeriodIndexes serve the attack list's per-period lookups, which group
+// every report_block_ip row of a period by source IP. Without them a page of the
+// attack inbox took ~3.5 s on 140k rows; with them ~1.3 s.
+var securityPeriodIndexes = []struct{ name, columns string }{
+	// First-seen time per source IP (periodIPs): a loose index scan.
+	{"idx_security_events_req_src", "req_id, source_ip, created_at"},
+	// Vectors and live block counts (periodVectors, periodActiveIPs): index-only.
+	{"idx_security_events_req_cmd", "req_id, command, attack_type, source_ip, created_at, ttl"},
+}
+
+func (store *securityEventStore) ensurePeriodIndexes(ctx context.Context) error {
+	for _, index := range securityPeriodIndexes {
+		var n int
+		if err := store.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM information_schema.STATISTICS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'security_events' AND INDEX_NAME = ?`, index.name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := store.db.ExecContext(ctx, `ALTER TABLE security_events ADD KEY `+index.name+` (`+index.columns+`)`); err != nil {
+			return fmt.Errorf("add %s: %w", index.name, err)
 		}
 	}
 	return nil

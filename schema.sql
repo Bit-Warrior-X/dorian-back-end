@@ -423,6 +423,8 @@ CREATE TABLE IF NOT EXISTS `security_events` (
   PRIMARY KEY (`id`) USING BTREE,
   KEY `idx_security_events_server_created` (`server_id`,`created_at`),
   KEY `idx_security_events_req` (`req_id`,`created_at`),
+  KEY `idx_security_events_req_src` (`req_id`,`source_ip`,`created_at`),
+  KEY `idx_security_events_req_cmd` (`req_id`,`command`,`attack_type`,`source_ip`,`created_at`,`ttl`),
   KEY `idx_security_events_lifecycle` (`command`,`event_data`,`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
