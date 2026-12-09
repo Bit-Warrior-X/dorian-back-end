@@ -80,18 +80,8 @@ func handleServerHostMetrics(w http.ResponseWriter, r *http.Request, servers sto
 		return
 	}
 
-	probeCtx, cancel := context.WithTimeout(r.Context(), remoteHostMetricsTimeout)
-	defer cancel()
-
-	metrics, err := remotesvc.ProbeHostMetrics(probeCtx, sshTargetFromView(view))
+	metrics, err := panelHostMetrics.get(r.Context(), serverID, sshTargetFromView(view))
 	if err != nil {
-		log.Printf("[api] GET /servers/%d/host-metrics failed ssh_target=%s@%s:%s: %v",
-			serverID,
-			strings.TrimSpace(view.SSHUser),
-			strings.TrimSpace(view.IP),
-			strings.TrimSpace(view.SSHPort),
-			err,
-		)
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -169,19 +159,8 @@ func handleServersHostMetricsBatch(w http.ResponseWriter, r *http.Request, serve
 				return
 			}
 
-			probeCtx, cancel := context.WithTimeout(r.Context(), remoteHostMetricsTimeout)
-			defer cancel()
-			metrics, probeErr := remotesvc.ProbeHostMetrics(probeCtx, sshTargetFromView(view))
+			metrics, probeErr := panelHostMetrics.get(r.Context(), serverID, sshTargetFromView(view))
 			results[i] = row{id: serverID, metrics: metrics, err: probeErr}
-			if probeErr != nil {
-				log.Printf("[api] GET /servers/host-metrics id=%d failed ssh_target=%s@%s:%s: %v",
-					serverID,
-					strings.TrimSpace(view.SSHUser),
-					strings.TrimSpace(view.IP),
-					strings.TrimSpace(view.SSHPort),
-					probeErr,
-				)
-			}
 		}(i, serverID)
 	}
 	wg.Wait()
