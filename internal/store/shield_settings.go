@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,6 +33,15 @@ const (
 	ShieldServiceStreaming = "streaming"
 )
 
+// ShieldProfile is the application a site's Proxy Shield add-on protects.
+// Shield is opt-in per site: with Enabled false only the general request rules
+// below (access mode, direct IP, scan traps, filters, ASN / network type,
+// smart detection, attack mode) apply. Those rules are part of every site's
+// WAF and work for any website.
+const (
+	ShieldProfileXtream = "xtream" // Xtream Codes / XUI IPTV panels
+)
+
 // ShieldTier gates Full vs Limited UI (Phase 8; default full while building).
 const (
 	ShieldTierFull    = "full"
@@ -41,7 +51,12 @@ const (
 // ShieldSettings is the panel-side Proxy Shield configuration for a site.
 type ShieldSettings struct {
 	Tier        string `json:"tier"`
-	ServiceType string `json:"serviceType"`
+	ServiceType string `json:"serviceType"` // deprecated: use Enabled + Profile
+
+	// Proxy Shield add-on. Enabled turns on the profile's application checks
+	// (for Xtream: user blocks, sharing, device-ID scans, stream and API limits).
+	Enabled bool   `json:"enabled"`
+	Profile string `json:"profile"`
 
 	// Attack mode (Phase 1)
 	AttackMode         string  `json:"attackMode"`
@@ -147,6 +162,8 @@ func DefaultShieldSettings() ShieldSettings {
 		AttackThresholdRPM:    3000,
 		AttackMultiple:        5,
 		ServiceType:           ShieldServiceGeneral,
+		Enabled:               false,
+		Profile:               ShieldProfileXtream,
 		WhitelistOnly:         false,
 		MaintenanceMode:       false,
 		MaintenanceMessage:    "Service temporarily unavailable. Please try again later.",
@@ -168,14 +185,14 @@ func DefaultShieldSettings() ShieldSettings {
 		MacScanLimit:          10,
 		MacScanWindowS:        60,
 		MacScanBanMin:         120,
-		SmartMode:             ShieldSmartModeMonitor,
+		SmartMode:             ShieldSmartModeOff,
 		BlockVPN:              false,
 		BlockTor:              false,
 		BlockDatacenter:       false,
 		AsnAllow:              []string{},
 		AsnDeny:               []string{},
 		DenyDirectIP:          false,
-		ScanTrapEnabled:       true,
+		ScanTrapEnabled:       false,
 		ScanTrapBanMin:        120,
 	}
 }
@@ -191,7 +208,85 @@ func (store *shieldSettingsStore) EnsureSchema(ctx context.Context) error {
 				FOREIGN KEY (site_id) REFERENCES sites (id)
 				ON DELETE CASCADE ON UPDATE CASCADE
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
-	return err
+	if err != nil {
+		return err
+	}
+	return store.migrateAddonFields(ctx)
+}
+
+// shieldAddonMigrated lists sites whose stored settings migrateAddonFields
+// rewrote at startup; their edges still hold the old document.
+var (
+	shieldAddonMigratedMu sync.Mutex
+	shieldAddonMigrated   []int64
+)
+
+// TakeShieldAddonMigratedSites returns (once) the sites migrated at startup,
+// so the API can push their Shield config to the edges again.
+func TakeShieldAddonMigratedSites() []int64 {
+	shieldAddonMigratedMu.Lock()
+	defer shieldAddonMigratedMu.Unlock()
+	out := shieldAddonMigrated
+	shieldAddonMigrated = nil
+	return out
+}
+
+// migrateAddonFields gives rows saved before Shield became an opt-in add-on
+// an explicit enabled / profile. Rows that predate serviceType (they were made
+// for Xtream panels) or say "streaming" keep Shield on; general, website and
+// api sites get it off, which leaves their general request rules unchanged.
+func (store *shieldSettingsStore) migrateAddonFields(ctx context.Context) error {
+	rows, err := store.db.QueryContext(ctx, `
+		SELECT site_id, settings_json FROM shield_settings
+		WHERE JSON_EXTRACT(settings_json, '$.enabled') IS NULL`)
+	if err != nil {
+		return err
+	}
+	type pending struct {
+		siteID int64
+		raw    []byte
+	}
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.siteID, &p.raw); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var migrated []int64
+	for _, p := range todo {
+		doc := map[string]any{}
+		if err := json.Unmarshal(p.raw, &doc); err != nil {
+			continue
+		}
+		st, _ := doc["serviceType"].(string)
+		st = strings.ToLower(strings.TrimSpace(st))
+		doc["enabled"] = st == "" || st == ShieldServiceStreaming
+		doc["profile"] = ShieldProfileXtream
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			return err
+		}
+		if _, err := store.db.ExecContext(ctx, `
+			UPDATE shield_settings SET settings_json = ?
+			WHERE site_id = ? AND JSON_EXTRACT(settings_json, '$.enabled') IS NULL`,
+			string(raw), p.siteID); err != nil {
+			return err
+		}
+		migrated = append(migrated, p.siteID)
+	}
+	if len(migrated) > 0 {
+		shieldAddonMigratedMu.Lock()
+		shieldAddonMigrated = append(shieldAddonMigrated, migrated...)
+		shieldAddonMigratedMu.Unlock()
+	}
+	return nil
 }
 
 func (store *shieldSettingsStore) Get(ctx context.Context, siteID int64) (ShieldSettings, error) {
@@ -269,11 +364,13 @@ func NormalizeShieldSettings(in ShieldSettings) ShieldSettings {
 		out.AttackMode = ShieldAttackModeAuto
 	}
 	switch strings.ToLower(strings.TrimSpace(out.SmartMode)) {
-	case ShieldSmartModeOff, ShieldSmartModeOn:
+	case ShieldSmartModeMonitor, ShieldSmartModeOn:
 		out.SmartMode = strings.ToLower(strings.TrimSpace(out.SmartMode))
 	default:
-		out.SmartMode = ShieldSmartModeMonitor
+		out.SmartMode = ShieldSmartModeOff
 	}
+	// Only one profile exists today.
+	out.Profile = ShieldProfileXtream
 	if out.AttackThresholdRPM < 100 {
 		out.AttackThresholdRPM = 100
 	}

@@ -715,7 +715,8 @@ paths:
         Called by Dorian when a site is created or updated (once per assigned
         edge server). Carries domain, SSL, classified WAF rules from
         `waf_rule_id`, compress, cache rules, selected HTTP/HTTPS site
-        listening ports, and upstream servers.
+        listening ports, upstream servers, and `shield` (the document of
+        `l7_update_shield`; when absent the edge keeps the stored one).
       requestBody:
         required: true
         content:
@@ -856,6 +857,77 @@ paths:
       responses:
         "200":
           description: Site configuration applied
+        "4XX":
+          $ref: "#/components/responses/AgentError"
+
+  /API/L7/l7_update_shield:
+    post:
+      tags: [L7 Traffic]
+      summary: Push one site's edge rules and Proxy Shield add-on
+      description: |
+        Called by Dorian when a site's Shield settings, request filters, user
+        blocks or closed users change (once per assigned edge). The same
+        document also travels inside `l7_update_site` as `shield`. Angelos
+        stores it in Redis `shield:{site_id}` and publishes `shield:updates`;
+        Athens applies it in `shield.lua`, after the WAF whitelist and before
+        the other WAF rules.
+
+        Two groups of settings, one document:
+        - **General edge rules, for every site** (each off until turned on):
+          `maintenanceMode`, `whitelistOnly` (uses the WAF whitelist),
+          `denyDirectIp`, `scanTrapEnabled`, `filters`, `asnAllow` /
+          `asnDeny`, `blockVpn` / `blockTor` / `blockDatacenter`, `smartMode`.
+        - **Proxy Shield add-on**, only when `enabled` is true; `profile` names
+          the application. The one profile, `xtream`, adds the Xtream API rate
+          limit and auto-ban, `user_blocks`, `closed_users`, sharing detection,
+          device-ID (MAC) scans and concurrent stream limits. A document without
+          `enabled` means the add-on is off.
+
+        `attackMode` is stored but not applied per site: flood detection is
+        per edge (`l7_update_l7guard`). Expiry times (`expiresAt`, `opensAt`)
+        may be epoch seconds or RFC 3339 strings; Angelos stores epoch seconds.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              token: "<edge token>"
+              site_id: 55
+              domain: tv.example.com
+              settings:
+                enabled: true
+                profile: xtream
+                tier: full
+                maintenanceMode: false
+                whitelistOnly: false
+                denyDirectIp: true
+                scanTrapEnabled: false
+                smartMode: "off"
+                apiLimitPerIpMinute: 120
+                concurrentStreamsPerIp: 3
+                concurrentStreamsPerUser: 3
+                sharingEnabled: true
+                macScanEnabled: true
+              filters:
+                - id: 1
+                  name: ua regex
+                  enabled: true
+                  dryRun: true
+                  matchField: user_agent
+                  matchOp: regex
+                  matchValue: "(?i)curl|wget"
+              user_blocks:
+                - username: baduser
+                  permanent: false
+                  reason: manual
+                  expiresAt: "2026-12-08T10:00:00Z"
+              closed_users:
+                - username: shared1
+                  status: closed
+                  opensAt: "2026-12-08T10:00:00Z"
+      responses:
+        "200":
+          description: Shield document stored
         "4XX":
           $ref: "#/components/responses/AgentError"
 

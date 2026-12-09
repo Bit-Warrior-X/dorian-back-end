@@ -112,6 +112,11 @@ func tryHandleSiteShield(
 				return true
 			}
 			current, _ := shield.Get(r.Context(), siteID)
+			// The plan is set by an admin (it will come from the site's license);
+			// a customer save keeps the current one.
+			if !requestIsAdmin(r) {
+				payload.Tier = current.Tier
+			}
 			// Limited cannot change Full-only fields unless upgrading tier to full in the same save.
 			if current.Tier == store.ShieldTierLimited && payload.Tier != store.ShieldTierFull {
 				payload.Tier = store.ShieldTierLimited
@@ -300,7 +305,7 @@ func handleShieldOverview(
 		attackModeChip(settings, anyAttackDetect, anyL7Running),
 		sharingChip(settings),
 	}
-	if settings.ServiceType == store.ShieldServiceGeneral || settings.ServiceType == store.ShieldServiceStreaming {
+	if settings.Enabled {
 		layers = append(layers, macScanChip(settings))
 	}
 
@@ -375,13 +380,21 @@ func badIPChip(statuses []store.ShieldFeedStatus) store.ShieldLayerChip {
 	return chip
 }
 
+// shieldAddonOffDetail labels chips for checks that belong to the Proxy Shield
+// add-on (the Xtream profile) when a site has it off.
+const shieldAddonOffDetail = "Proxy Shield add-on off"
+
 func rateLimitChip(settings store.ShieldSettings) store.ShieldLayerChip {
+	// The per-IP API limit is part of the Xtream profile; WAF rate limits are separate.
+	if !settings.Enabled {
+		return store.ShieldLayerChip{ID: "rate_limit", Label: "Rate limit", State: "off", Detail: shieldAddonOffDetail, Source: "shield"}
+	}
 	return store.ShieldLayerChip{
 		ID:     "rate_limit",
 		Label:  "Rate limit",
 		State:  "ok",
-		Detail: fmt.Sprintf("%d / IP / min", settings.APILimitPerIPMinute),
-		Source: "waf",
+		Detail: fmt.Sprintf("%d / IP / min (Xtream API)", settings.APILimitPerIPMinute),
+		Source: "shield",
 	}
 }
 
@@ -403,6 +416,11 @@ func scanChip(settings store.ShieldSettings) store.ShieldLayerChip {
 
 func sharingChip(settings store.ShieldSettings) store.ShieldLayerChip {
 	chip := store.ShieldLayerChip{ID: "sharing", Label: "Account sharing", Source: "shield"}
+	if !settings.Enabled {
+		chip.State = "off"
+		chip.Detail = shieldAddonOffDetail
+		return chip
+	}
 	if !settings.SharingEnabled {
 		chip.State = "off"
 		chip.Detail = "Disabled"
