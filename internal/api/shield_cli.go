@@ -488,11 +488,11 @@ func buildShieldTraffic(r *http.Request, siteID int64, deps shieldCLIDeps) map[s
 	if blocked, err := deps.traffic.SumBlockedRequests(r.Context(), start, end, scope); err == nil {
 		out["blockedRequests"] = blocked
 	}
-	// Monthly quota meter: use blocked+country sum as a rough request stand-in when present.
+	// Proxy Shield is licensed per site with no request quota, so there is no
+	// quota meter: month-to-date requests are reported for information only.
 	monthStart := time.Date(end.Year(), end.Month(), 1, 0, 0, 0, 0, time.UTC)
 	if n, err := deps.traffic.SumIspRequests(r.Context(), monthStart, end, scope); err == nil {
 		out["monthRequests"] = n
-		out["monthQuota"] = int64(50_000_000) // panel placeholder quota
 	}
 	return out
 }

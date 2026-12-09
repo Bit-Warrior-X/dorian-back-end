@@ -120,6 +120,12 @@ func tryHandleSiteShield(
 			if !requestIsAdmin(r) {
 				payload.Tier = current.Tier
 			}
+			// Turning Shield on needs the Proxy Shield add-on; an admin may
+			// still turn it on (trials, support).
+			if payload.Enabled && !current.Enabled && !requestIsAdmin(r) && !shieldAddonLicensed(r.Context(), siteID) {
+				writeError(w, http.StatusPaymentRequired, "Proxy Shield add-on is not licensed for this site — order it under Orders → Add-on")
+				return true
+			}
 			// Limited cannot change Full-only fields unless upgrading tier to full in the same save.
 			if current.Tier == store.ShieldTierLimited && payload.Tier != store.ShieldTierFull {
 				payload.Tier = store.ShieldTierLimited
@@ -322,6 +328,7 @@ func handleShieldOverview(
 		Layers:   layers,
 		Edges:    edges,
 		Notes:    notes,
+		Addon:    shieldAddonState(r.Context(), siteID),
 	})
 }
 

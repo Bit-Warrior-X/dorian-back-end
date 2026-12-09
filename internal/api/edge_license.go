@@ -573,6 +573,36 @@ func lookupInstallableSiteLicense(ctx context.Context, siteID int64) (store.Lice
 	}
 }
 
+// shieldAddonLicensed reports whether a site holds a current Proxy Shield
+// add-on license. Without an order store (tests, tools) everything is licensed.
+func shieldAddonLicensed(ctx context.Context, siteID int64) bool {
+	if panelOrderStore == nil {
+		return true
+	}
+	license, err := panelOrderStore.LicenseFor(ctx, store.LicenseScopeShield, siteID)
+	if err != nil {
+		return false
+	}
+	return licenseStillCovers(license)
+}
+
+// shieldAddonState describes the site's Shield add-on for the overview; nil
+// when the panel does not bill licenses.
+func shieldAddonState(ctx context.Context, siteID int64) *store.ShieldAddonState {
+	if panelOrderStore == nil {
+		return nil
+	}
+	license, err := panelOrderStore.LicenseFor(ctx, store.LicenseScopeShield, siteID)
+	if err != nil {
+		return &store.ShieldAddonState{}
+	}
+	end := license.CurrentPeriodEnd
+	return &store.ShieldAddonState{
+		Licensed: licenseStillCovers(license), LicenseID: license.ID,
+		Status: license.Status, Period: license.Period, EndsAt: &end,
+	}
+}
+
 // siteLicenseAssignBlock explains why a site cannot be placed on an edge yet.
 func siteLicenseAssignBlock(ctx context.Context, siteID int64) string {
 	if panelOrderStore == nil || siteID <= 0 {

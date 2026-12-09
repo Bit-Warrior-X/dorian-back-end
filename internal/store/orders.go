@@ -33,6 +33,10 @@ const (
 
 	LicenseScopeServer = "server"
 	LicenseScopeSite   = "site"
+	// LicenseScopeShield is the Proxy Shield add-on of one site (target_id is
+	// the site id). It is its own scope so the site-license rules (a lapsed
+	// site license removes the site from its edges) never apply to it.
+	LicenseScopeShield = "shield"
 
 	// Edge licenses are one row per layer: kind L4 (layer l4) or L7 (layer l7).
 	// "Unified" is no longer a license kind; it survives only as the deploy
@@ -42,6 +46,7 @@ const (
 	LicenseKindUnified      = "Unified"
 	LicenseKindSiteOwn      = "SITE_OWN"
 	LicenseKindSitePlatform = "SITE_PLATFORM"
+	LicenseKindShield       = "SHIELD"
 
 	LicenseLayerL4 = "l4"
 	LicenseLayerL7 = "l7"
@@ -57,6 +62,7 @@ const (
 	CatalogSiteOwn      = "SITE_OWN"
 	CatalogSitePlatform = "SITE_PLATFORM"
 	CatalogSetupFee     = "SETUP_FEE"
+	CatalogShieldAddon  = "SHIELD_ADDON"
 
 	ServerKindPlatform = "platform"
 	ServerKindCustomer = "customer"
@@ -115,6 +121,9 @@ type OrderDetails struct {
 	UpgradesDone     []int64     `json:"upgradesDone,omitempty"`
 	RenewLicenseIDs  []int64     `json:"renewLicenseIds,omitempty"`
 	CoTermEnd        *time.Time  `json:"coTermEnd,omitempty"`
+	// ShieldSiteIDs are existing sites that get the Proxy Shield add-on.
+	ShieldSiteIDs []int64 `json:"shieldSiteIds,omitempty"`
+	ShieldDone    []int64 `json:"shieldDone,omitempty"`
 	// PlatformServerIDs are the Dorian edges chosen by the operator for platform sites.
 	PlatformServerIDs []int64 `json:"platformServerIds,omitempty"`
 }
@@ -247,6 +256,7 @@ var defaultCatalog = []struct {
 	{CatalogSiteOwn, "Site on own edge", "L7 protection for one site on your edge", 10, 96, false, 13},
 	{CatalogSitePlatform, "Site on platform edge", "L7 protection for one site on Dorian edges", 20, 192, false, 14},
 	{CatalogSetupFee, "Edge install fee", "One-time installation per new edge", 0, 0, true, 15},
+	{CatalogShieldAddon, "Proxy Shield add-on", "Xtream / IPTV protection for one site", 15, 144, false, 16},
 }
 
 func (s *orderStore) EnsureSchema(ctx context.Context) error {
@@ -810,7 +820,7 @@ const licenseSelect = `
 	FROM licenses l
 	LEFT JOIN users u ON u.id = l.user_id
 	LEFT JOIN servers sv ON l.scope = 'server' AND sv.id = l.target_id
-	LEFT JOIN sites st ON l.scope = 'site' AND st.id = l.target_id`
+	LEFT JOIN sites st ON l.scope IN ('site', 'shield') AND st.id = l.target_id`
 
 func scanLicense(row rowScanner) (License, error) {
 	var license License

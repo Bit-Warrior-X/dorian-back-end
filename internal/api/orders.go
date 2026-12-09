@@ -178,6 +178,9 @@ func orderNotifySummary(order store.Order) string {
 	for _, id := range order.Details.UpgradeServerIDs {
 		parts = append(parts, fmt.Sprintf("L4 upgrade on edge #%d", id))
 	}
+	for _, id := range order.Details.ShieldSiteIDs {
+		parts = append(parts, fmt.Sprintf("Proxy Shield on site #%d", id))
+	}
 	for _, site := range order.Details.Sites {
 		domain := firstNonEmpty(site.Domain, fmt.Sprintf("site #%d", site.SiteID))
 		if site.Placement == "platform" {
@@ -273,6 +276,9 @@ func (svc *orderService) buildOrder(ctx context.Context, customerID int64, paylo
 	}
 	if order.Kind == store.OrderKindAddon {
 		order.Details.CoTermEnd = coTermEnd(licenses, order.ParentOrderID, order.Period)
+		if shieldOnlyOrder(order.Details) {
+			order.Details.CoTermEnd = shieldCoTermEnd(licenses, order.Details.ShieldSiteIDs)
+		}
 	}
 	renewals := make([]store.License, 0)
 	if len(order.Details.RenewLicenseIDs) > 0 {
@@ -333,6 +339,30 @@ func coTermEnd(licenses []store.License, parentOrderID *int64, period string) *t
 	return end
 }
 
+// shieldOnlyOrder is an add-on order that only adds Proxy Shield to sites.
+func shieldOnlyOrder(d store.OrderDetails) bool {
+	return len(d.ShieldSiteIDs) > 0 && len(d.Edges) == 0 && len(d.Sites) == 0 && len(d.UpgradeServerIDs) == 0
+}
+
+// shieldCoTermEnd is the latest current end among the chosen sites' licenses:
+// a Shield add-on ends with its site, so it is prorated to that end.
+func shieldCoTermEnd(licenses []store.License, siteIDs []int64) *time.Time {
+	var end *time.Time
+	for _, license := range licenses {
+		if license.Scope != store.LicenseScopeSite || !containsID(siteIDs, license.TargetID) || !licenseStillCovers(license) {
+			continue
+		}
+		if !license.CurrentPeriodEnd.After(time.Now()) {
+			continue
+		}
+		if end == nil || license.CurrentPeriodEnd.After(*end) {
+			t := license.CurrentPeriodEnd
+			end = &t
+		}
+	}
+	return end
+}
+
 // mergeOrderSecrets keeps stored SSH secrets when a draft edit leaves them blank.
 func mergeOrderSecrets(next *store.OrderDetails, prev store.OrderDetails) {
 	for i := range next.Edges {
@@ -358,10 +388,23 @@ func mergeOrderSecrets(next *store.OrderDetails, prev store.OrderDetails) {
 // ownershipFromLicenses: edges with a current L7 license can host the customer's
 // sites; those without a current L4 license can also take the L4 add-on.
 func ownershipFromLicenses(licenses []store.License) orderOwnership {
-	own := orderOwnership{l7ServerIDs: map[int64]bool{}, upgradeable: map[int64]bool{}}
+	own := orderOwnership{l7ServerIDs: map[int64]bool{}, upgradeable: map[int64]bool{}, shieldable: map[int64]bool{}, sitePeriod: map[int64]string{}}
 	hasL4 := map[int64]bool{}
+	licensedSites, shielded := map[int64]bool{}, map[int64]bool{}
 	for _, license := range licenses {
-		if license.Scope != store.LicenseScopeServer || !licenseStillCovers(license) {
+		if !licenseStillCovers(license) {
+			continue
+		}
+		switch license.Scope {
+		case store.LicenseScopeSite:
+			licensedSites[license.TargetID] = true
+			own.sitePeriod[license.TargetID] = license.Period
+			continue
+		case store.LicenseScopeShield:
+			shielded[license.TargetID] = true
+			continue
+		case store.LicenseScopeServer:
+		default:
 			continue
 		}
 		switch license.Layer {
@@ -374,6 +417,11 @@ func ownershipFromLicenses(licenses []store.License) orderOwnership {
 	for id := range own.l7ServerIDs {
 		if !hasL4[id] {
 			own.upgradeable[id] = true
+		}
+	}
+	for id := range licensedSites {
+		if !shielded[id] {
+			own.shieldable[id] = true
 		}
 	}
 	return own
