@@ -36,7 +36,7 @@ func TestFetchEdgeAttackListSignsAndPages(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if err := verifyEdgeSignature(token, r.Method, r.URL.Path, r.Header, nil, time.Now()); err != nil {
+		if err := verifyEdgeSignature(token, r.Method, r.URL.RequestURI(), r.Header, nil, time.Now()); err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 			return
 		}

@@ -19,21 +19,21 @@ func TestEdgeSignatureRoundTrip(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	signEdgeRequest(req, "edge-token", body, now)
 
-	if err := verifyEdgeSignature("edge-token", req.Method, req.URL.Path, req.Header, body, now.Add(time.Minute)); err != nil {
+	if err := verifyEdgeSignature("edge-token", req.Method, req.URL.RequestURI(), req.Header, body, now.Add(time.Minute)); err != nil {
 		t.Fatalf("valid signature rejected: %v", err)
 	}
 	cases := map[string]func() error{
 		"wrong token": func() error {
-			return verifyEdgeSignature("other", req.Method, req.URL.Path, req.Header, body, now)
+			return verifyEdgeSignature("other", req.Method, req.URL.RequestURI(), req.Header, body, now)
 		},
 		"tampered body": func() error {
-			return verifyEdgeSignature("edge-token", req.Method, req.URL.Path, req.Header, []byte(`{"server_id":8}`), now)
+			return verifyEdgeSignature("edge-token", req.Method, req.URL.RequestURI(), req.Header, []byte(`{"server_id":8}`), now)
 		},
 		"different path": func() error {
 			return verifyEdgeSignature("edge-token", req.Method, "/API/L7/l7_delete_site", req.Header, body, now)
 		},
 		"replayed later": func() error {
-			return verifyEdgeSignature("edge-token", req.Method, req.URL.Path, req.Header, body, now.Add(10*time.Minute))
+			return verifyEdgeSignature("edge-token", req.Method, req.URL.RequestURI(), req.Header, body, now.Add(10*time.Minute))
 		},
 		"missing headers": func() error {
 			return verifyEdgeSignature("edge-token", req.Method, req.URL.Path, http.Header{}, body, now)
@@ -43,6 +43,41 @@ func TestEdgeSignatureRoundTrip(t *testing.T) {
 		if check() == nil {
 			t.Errorf("%s: expected rejection", name)
 		}
+	}
+}
+
+// Two identical requests in the same second get different signatures, so
+// Angelos' replay guard does not refuse the second one; each still verifies
+// against path?query as Angelos checks it.
+func TestEdgeSignatureNonceMakesIdenticalRequestsDistinct(t *testing.T) {
+	body := []byte(`{"server_id":7}`)
+	now := time.Unix(1_800_000_000, 0)
+	a := httptest.NewRequest(http.MethodPost, "http://10.0.0.1:5000/API/L7/l7_update_site", nil)
+	b := httptest.NewRequest(http.MethodPost, "http://10.0.0.1:5000/API/L7/l7_update_site", nil)
+	signEdgeRequest(a, "edge-token", body, now)
+	signEdgeRequest(b, "edge-token", body, now)
+	if a.Header.Get(edgeSignatureHeader) == b.Header.Get(edgeSignatureHeader) {
+		t.Fatal("identical requests in one second share a signature")
+	}
+	if a.URL.Query().Get(edgeSignatureNonceParam) == "" {
+		t.Fatal("no nonce in the query")
+	}
+	for _, r := range []*http.Request{a, b} {
+		if err := verifyEdgeSignature("edge-token", r.Method, r.URL.Path+"?"+r.URL.RawQuery, r.Header, body, now); err != nil {
+			t.Fatalf("signature with nonce rejected: %v", err)
+		}
+		if verifyEdgeSignature("edge-token", r.Method, r.URL.Path, r.Header, body, now) == nil {
+			t.Fatal("signature must cover the nonce")
+		}
+	}
+	// Existing query parameters are kept and signed.
+	c := httptest.NewRequest(http.MethodGet, "http://10.0.0.1:5000/API/attacks?since=5&limit=10", nil)
+	signEdgeRequest(c, "edge-token", nil, now)
+	if c.URL.Query().Get("since") != "5" || c.URL.Query().Get("limit") != "10" {
+		t.Fatalf("query lost: %s", c.URL.RawQuery)
+	}
+	if err := verifyEdgeSignature("edge-token", c.Method, c.URL.RequestURI(), c.Header, nil, now); err != nil {
+		t.Fatalf("signed GET rejected: %v", err)
 	}
 }
 
@@ -77,7 +112,7 @@ func TestNewL7EdgeRequestSignsAndHonoursAgentConfig(t *testing.T) {
 	if strings.Contains(got.Header.Get(edgeSignatureHeader)+got.Header.Get("Authorization"), "tok-1") {
 		t.Fatal("edge token must not be sent in clear")
 	}
-	if err := verifyEdgeSignature("tok-1", got.Method, got.URL.Path, got.Header, gotBody, time.Now()); err != nil {
+	if err := verifyEdgeSignature("tok-1", got.Method, got.URL.RequestURI(), got.Header, gotBody, time.Now()); err != nil {
 		t.Fatalf("edge-side verification failed: %v", err)
 	}
 }
