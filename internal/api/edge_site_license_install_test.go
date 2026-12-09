@@ -16,7 +16,11 @@ func TestInstallEdgeSiteLicenseV2AgainstLiveEdge20(t *testing.T) {
 		t.Skip("set RUN_LIVE_EDGE_LICENSE_TEST=1 to hit live edge-20")
 	}
 	panelDeployLicenseBaseURL = "http://127.0.0.1:9090"
-	db, err := sql.Open("mysql", "dorian:StrongPassword123!@tcp(127.0.0.1:3306)/cdnproxy?parseTime=true")
+	dsn := os.Getenv("LIVE_EDGE_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("set LIVE_EDGE_TEST_MYSQL_DSN to the panel database")
+	}
+	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
