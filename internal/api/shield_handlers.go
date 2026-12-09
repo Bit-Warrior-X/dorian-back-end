@@ -350,6 +350,9 @@ func firewallChip(l4Up bool, edgeCount int) store.ShieldLayerChip {
 	return chip
 }
 
+// feedStaleAfter: edges sync the shared feeds hourly.
+const feedStaleAfter = 3 * time.Hour
+
 func badIPChip(statuses []store.ShieldFeedStatus) store.ShieldLayerChip {
 	chip := store.ShieldLayerChip{
 		ID:     "bad_ip_lists",
@@ -363,6 +366,8 @@ func badIPChip(statuses []store.ShieldFeedStatus) store.ShieldLayerChip {
 	}
 	bestOK := false
 	total := 0
+	tor := 0
+	var newest *time.Time
 	for _, s := range statuses {
 		if s.OK {
 			bestOK = true
@@ -370,10 +375,28 @@ func badIPChip(statuses []store.ShieldFeedStatus) store.ShieldLayerChip {
 		if s.TotalCIDRs > total {
 			total = s.TotalCIDRs
 		}
+		if s.Feeds["tor"] > tor {
+			tor = s.Feeds["tor"]
+		}
+		// Freshness counts only edges whose lists are good: an ok edge whose
+		// sync died must not hide behind a fresh failing one.
+		if s.OK && s.UpdatedAt != nil && (newest == nil || s.UpdatedAt.After(*newest)) {
+			newest = s.UpdatedAt
+		}
 	}
 	if bestOK {
 		chip.State = "ok"
 		chip.Detail = fmt.Sprintf("%d CIDRs synced", total)
+		if tor > 0 {
+			chip.Detail += fmt.Sprintf(" · %d Tor exits", tor)
+		}
+		// Edges sync hourly; three missed syncs means the lists are going stale.
+		if newest != nil {
+			if age := time.Since(*newest); age > feedStaleAfter {
+				chip.State = "warn"
+				chip.Detail += fmt.Sprintf(" · last sync %s ago", age.Round(time.Hour))
+			}
+		}
 		return chip
 	}
 	chip.State = "warn"
