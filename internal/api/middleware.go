@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -77,7 +78,32 @@ func (c corsConfig) isAllowed(origin string) bool {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	// ctx is the request's context, so writeErrorResponse can tell a failure
+	// caused by the client leaving (a page change cancels its queries) from a
+	// real one.
+	ctx context.Context
 }
+
+// clientGone reports whether w belongs to a request whose client has already
+// disconnected (its context is cancelled). Errors written then are not
+// failures of the panel: the browser left, and the query was cancelled.
+func clientGone(w http.ResponseWriter) bool {
+	// Inner middleware (audit) wraps the recorder again: unwrap down to it.
+	for i := 0; i < 8 && w != nil; i++ {
+		if rec, ok := w.(*statusRecorder); ok {
+			return rec.ctx != nil && rec.ctx.Err() != nil
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+	return false
+}
+
+// Unwrap returns the wrapped writer (http.ResponseController convention).
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 func (s *statusRecorder) WriteHeader(code int) {
 	if s.status == 0 {
@@ -113,7 +139,7 @@ func withRequestLogging(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-Id", reqID)
 
-		rec := &statusRecorder{ResponseWriter: w, status: 0}
+		rec := &statusRecorder{ResponseWriter: w, status: 0, ctx: r.Context()}
 		next.ServeHTTP(rec, r)
 		duration := time.Since(start)
 		path := r.URL.Path
@@ -125,9 +151,10 @@ func withRequestLogging(next http.Handler) http.Handler {
 			status = http.StatusOK
 		}
 		level := "info"
-		if status >= 500 {
+		gone := r.Context().Err() != nil
+		if status >= 500 && !gone {
 			level = "error"
-		} else if status >= 400 {
+		} else if status >= 400 && !gone {
 			level = "warn"
 		}
 		fields := map[string]any{
@@ -136,6 +163,9 @@ func withRequestLogging(next http.Handler) http.Handler {
 			"path":        path,
 			"status":      status,
 			"duration_ms": duration.Milliseconds(),
+		}
+		if gone {
+			fields["client_gone"] = true
 		}
 		if remote := strings.TrimSpace(r.RemoteAddr); remote != "" {
 			fields["remote"] = remote
