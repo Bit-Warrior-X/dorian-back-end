@@ -601,14 +601,22 @@ func emitNotificationWebhook(userID int64, input store.NotificationInput) {
 	}
 	category := strings.ToLower(strings.TrimSpace(input.Kind))
 	switch category {
-	case store.WebhookEventAttack, store.WebhookEventLicense, store.WebhookEventOrder:
+	case store.WebhookEventAttack, store.WebhookEventEdge, store.WebhookEventLicense, store.WebhookEventOrder:
 	default:
 		return
 	}
 	status := strings.ToLower(strings.TrimSpace(input.Status))
 	severity := strings.ToLower(strings.TrimSpace(input.Severity))
-	if status == "resolved" {
+	if status == "resolved" || (category == store.WebhookEventEdge && status == "ended") {
 		severity = "resolved"
+	}
+	if category == store.WebhookEventEdge {
+		// edge.offline / edge.online read better than the alarm states.
+		if status == "ended" {
+			status = "online"
+		} else {
+			status = "offline"
+		}
 	}
 	evType := category
 	if status != "" {
