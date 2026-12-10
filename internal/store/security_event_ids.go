@@ -92,12 +92,21 @@ func (store *securityEventStore) EnsureSchema(ctx context.Context) error {
 
 // securityPeriodIndexes serve the attack list's per-period lookups, which group
 // every report_block_ip row of a period by source IP. Without them a page of the
-// attack inbox took ~3.5 s on 140k rows; with them ~1.3 s.
+// attack inbox took ~3.5 s on 140k rows; with them ~1.3 s, and ~1 s once
+// periodStats became index-only too.
 var securityPeriodIndexes = []struct{ name, columns string }{
 	// First-seen time per source IP (periodIPs): a loose index scan.
 	{"idx_security_events_req_src", "req_id, source_ip, created_at"},
-	// Vectors and live block counts (periodVectors, periodActiveIPs): index-only.
-	{"idx_security_events_req_cmd", "req_id, command, attack_type, source_ip, created_at, ttl"},
+	// Vectors, live block counts and per-period stats (periodVectors,
+	// periodActiveIPs, periodStats): index-only. event_data is almost always
+	// empty, so carrying it costs little and spares periodStats ~140k row reads.
+	{"idx_security_events_req_cmd_ev", "req_id, command, attack_type, source_ip, created_at, ttl, event_data"},
+}
+
+// retiredSecurityPeriodIndexes are dropped once their replacement exists.
+var retiredSecurityPeriodIndexes = []string{
+	// A prefix of idx_security_events_req_cmd_ev.
+	"idx_security_events_req_cmd",
 }
 
 func (store *securityEventStore) ensurePeriodIndexes(ctx context.Context) error {
@@ -113,6 +122,20 @@ func (store *securityEventStore) ensurePeriodIndexes(ctx context.Context) error 
 		}
 		if _, err := store.db.ExecContext(ctx, `ALTER TABLE security_events ADD KEY `+index.name+` (`+index.columns+`)`); err != nil {
 			return fmt.Errorf("add %s: %w", index.name, err)
+		}
+	}
+	for _, name := range retiredSecurityPeriodIndexes {
+		var n int
+		if err := store.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM information_schema.STATISTICS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'security_events' AND INDEX_NAME = ?`, name).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		if _, err := store.db.ExecContext(ctx, `ALTER TABLE security_events DROP KEY `+name); err != nil {
+			return fmt.Errorf("drop %s: %w", name, err)
 		}
 	}
 	return nil

@@ -607,6 +607,13 @@ func (store *securityEventStore) ListPeriodsPage(ctx context.Context, offset, li
 	}
 	if layer != "l7" {
 		periods = coalesceL4CampaignPeriods(periods)
+	}
+	// Enrichment below only fills fields of rows that are returned; trim first so a
+	// page of 30 does not pay for the 4x over-fetched fragments behind it.
+	if len(periods) > limit {
+		periods = periods[:limit]
+	}
+	if layer != "l7" {
 		if err := store.enrichCoalescedL4Campaigns(ctx, periods); err != nil {
 			return nil, err
 		}
@@ -616,9 +623,6 @@ func (store *securityEventStore) ListPeriodsPage(ctx context.Context, offset, li
 	}
 	if err := store.applyL7PeriodClocks(ctx, periods); err != nil {
 		return nil, err
-	}
-	if len(periods) > limit {
-		periods = periods[:limit]
 	}
 	return periods, nil
 }
@@ -754,7 +758,7 @@ func (store *securityEventStore) periodVectors(ctx context.Context, reqIDs []str
 		FROM security_events
 		WHERE req_id IN (`+sqlPlaceholders(len(reqIDs))+`) AND command = 'report_block_ip' AND attack_type <> ''
 		GROUP BY req_id, attack_type
-		ORDER BY req_id, sources DESC`, args...)
+		ORDER BY req_id, sources DESC, attack_type`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -794,7 +798,8 @@ func (store *securityEventStore) periodVectors(ctx context.Context, reqIDs []str
 		SELECT req_id, attack_type, MAX(CAST(NULLIF(ttl, '') AS UNSIGNED))
 		FROM security_events
 		WHERE req_id IN (`+sqlPlaceholders(len(reqIDs))+`) AND command = 'report_l7_attack' AND attack_type <> ''
-		GROUP BY req_id, attack_type`, args...)
+		GROUP BY req_id, attack_type
+		ORDER BY req_id, attack_type`, args...)
 	if err != nil {
 		return out, err
 	}
@@ -844,7 +849,8 @@ func (store *securityEventStore) periodVectors(ctx context.Context, reqIDs []str
 		SELECT req_id, event_data
 		FROM security_events
 		WHERE req_id IN (`+sqlPlaceholders(len(reqIDs))+`) AND command = 'report_protection'
-		  AND UPPER(event_data) LIKE '%START%'`, args...)
+		  AND UPPER(event_data) LIKE '%START%'
+		ORDER BY req_id, id`, args...)
 	if err != nil {
 		return out, err
 	}
@@ -1087,7 +1093,7 @@ func (store *securityEventStore) periodIPs(ctx context.Context, reqIDs []string,
 		FROM security_events
 		WHERE req_id IN (` + placeholders + `) AND source_ip <> ''
 		GROUP BY req_id, source_ip
-		ORDER BY req_id, first_at`
+		ORDER BY req_id, first_at, source_ip`
 	rows, err := store.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1322,16 +1328,42 @@ func parsePeriodTime(raw string) (time.Time, bool) {
 }
 
 func (store *securityEventStore) enrichCoalescedL4Campaigns(ctx context.Context, periods []SecurityEventPeriod) error {
+	// One round of queries for every campaign on the page instead of three per
+	// campaign: periodIPs caps per req_id and the others group by req_id, so the
+	// union gives each campaign the same rows it would get on its own.
+	var campaigns []int
+	idsByPeriod := map[int][]string{}
+	seenID := map[string]struct{}{}
+	var all []string
 	for i := range periods {
-		period := &periods[i]
-		if len(period.RelatedReqIDs) <= 1 || strings.EqualFold(period.Layer, "L7") {
+		if len(periods[i].RelatedReqIDs) <= 1 || strings.EqualFold(periods[i].Layer, "L7") {
 			continue
 		}
-		ids := normalizeReqIDList(period.RelatedReqIDs)
-		ips, err := store.periodIPs(ctx, ids, 40)
-		if err != nil {
-			return err
+		ids := normalizeReqIDList(periods[i].RelatedReqIDs)
+		campaigns = append(campaigns, i)
+		idsByPeriod[i] = ids
+		for _, id := range ids {
+			if _, ok := seenID[id]; !ok {
+				seenID[id] = struct{}{}
+				all = append(all, id)
+			}
 		}
+	}
+	if len(campaigns) == 0 {
+		return nil
+	}
+	ips, err := store.periodIPs(ctx, all, 40)
+	if err != nil {
+		return err
+	}
+	vectors, err := store.periodVectors(ctx, all)
+	if err != nil {
+		return err
+	}
+	var stats map[string]securityPeriodStats
+	for _, i := range campaigns {
+		period := &periods[i]
+		ids := idsByPeriod[i]
 		seen := map[string]struct{}{}
 		var blocked []string
 		for _, id := range ids {
@@ -1346,17 +1378,14 @@ func (store *securityEventStore) enrichCoalescedL4Campaigns(ctx context.Context,
 		period.BlockedIPs = blocked
 		period.IPCount = len(seen)
 		if period.IPCount == 0 {
-			stats, statsErr := store.periodStats(ctx, ids)
-			if statsErr != nil {
-				return statsErr
+			if stats == nil {
+				if stats, err = store.periodStats(ctx, all); err != nil {
+					return err
+				}
 			}
 			for _, id := range ids {
 				period.IPCount += stats[id].ipCount
 			}
-		}
-		vectors, err := store.periodVectors(ctx, ids)
-		if err != nil {
-			return err
 		}
 		var merged []PeriodVector
 		for _, id := range ids {
@@ -1366,8 +1395,7 @@ func (store *securityEventStore) enrichCoalescedL4Campaigns(ctx context.Context,
 		if title := multiAttackPeriodTitle(period.Vectors); title != "" {
 			period.Title = title
 		}
-		desc := periodDescription(period.IPCount, period.Status)
-		period.Description = desc
+		period.Description = periodDescription(period.IPCount, period.Status)
 	}
 	return nil
 }
