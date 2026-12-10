@@ -114,6 +114,10 @@ type ServerStore interface {
 	CountActiveRuntime(ctx context.Context) (int64, error)
 	CountScoped(ctx context.Context, serverIDs []int64) (total int64, active int64, err error)
 	UpdateServerUsers(ctx context.Context, serverID int64, userIDs []int64) error
+	// Admin tier changes made without an order (see ServerLicenseNote).
+	SetLicenseNote(ctx context.Context, note ServerLicenseNote) error
+	ClearLicenseNote(ctx context.Context, serverID int64) error
+	ListLicenseNotes(ctx context.Context) ([]ServerLicenseNote, error)
 	Create(ctx context.Context, input ServerInput) (Server, error)
 	GetView(ctx context.Context, serverID int64) (ServerView, error)
 	GetByToken(ctx context.Context, token string) (Server, error)
