@@ -120,7 +120,9 @@ func NewRouter(
 
 	auditResolver := &auditResolver{users: users, servers: servers, sites: sites, wafRules: wafRules, tokens: apiTokens}
 
-	handler := http.Handler(mux)
+	panelPoolStats = dbConn.Stats
+
+	handler := markHandlerStart(mux)
 	handler = withLicenseGuard(orders, sites, handler)
 	handler = withAuditLogging(auditLogs, auditResolver, handler)
 	handler = withViewerScope(users, handler)

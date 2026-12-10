@@ -139,9 +139,12 @@ func withRequestLogging(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-Id", reqID)
 
+		r, timing := withRequestTiming(r)
+		waits0, wait0 := poolSnapshot()
 		rec := &statusRecorder{ResponseWriter: w, status: 0, ctx: r.Context()}
 		next.ServeHTTP(rec, r)
-		duration := time.Since(start)
+		end := time.Now()
+		duration := end.Sub(start)
 		path := r.URL.Path
 		if strings.TrimSpace(path) == "" {
 			path = "/"
@@ -173,6 +176,7 @@ func withRequestLogging(next http.Handler) http.Handler {
 		if q := r.URL.RawQuery; q != "" {
 			fields["query"] = oneLineLogPreview(redactQueryForLog(q), 200)
 		}
+		addSlowRequestBreakdown(fields, start, end, timing, waits0, wait0)
 		applog.Event(level, "api", "http_request", fields)
 	})
 }
