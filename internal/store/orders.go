@@ -333,6 +333,7 @@ func (s *orderStore) EnsureSchema(ctx context.Context) error {
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 		`ALTER TABLE licenses ADD COLUMN IF NOT EXISTS cancel_at_period_end TINYINT(1) NOT NULL DEFAULT 0`,
 		`ALTER TABLE servers ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NOT NULL DEFAULT 'customer'`,
+		serverLicenseNotesSchema,
 		`ALTER TABLE license_plans ADD COLUMN IF NOT EXISTS category VARCHAR(16) NOT NULL DEFAULT 'tier'`,
 		`ALTER TABLE license_plans ADD COLUMN IF NOT EXISTS one_time TINYINT(1) NOT NULL DEFAULT 0`,
 	}

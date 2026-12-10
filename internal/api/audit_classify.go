@@ -281,10 +281,14 @@ func classifyEdgeAudit(method string, segs []string) auditClassification {
 		base.Action, base.BodyValues = "upgrade", true
 		base.DiffFields = []string{"license", "expiredDate"}
 		base.Describe = func(body map[string]any) string {
+			summary := "Change license of edge {target}"
 			if tier := auditBodyString(body, "licenseType"); tier != "" {
-				return "Change license of edge {target} to " + tier
+				summary += " to " + tier
 			}
-			return "Change license of edge {target}"
+			if reason := auditBodyString(body, "reason"); reason != "" {
+				summary += " (no charge: " + reason + ")"
+			}
+			return summary
 		}
 	case "listening-ports":
 		base.Category = "listening_port"

@@ -69,6 +69,7 @@ func registerOrderRoutes(mux *http.ServeMux, svc *orderService) {
 	mux.HandleFunc("POST /api/v1/licenses/{id}/cancel", svc.handleLicenseCancel)
 	mux.HandleFunc("POST /api/v1/licenses/{id}/resume", svc.handleLicenseResume)
 	mux.HandleFunc("PUT /api/v1/admin/order-catalog/{code}", requireAdmin(svc.handleCatalogPrice))
+	mux.HandleFunc("GET /api/v1/admin/server-license-notes", requireAdmin(handleServerLicenseNotes(svc.servers)))
 	mux.HandleFunc("GET /api/v1/admin/server-kinds", requireAdmin(svc.handleServerKinds))
 	mux.HandleFunc("PUT /api/v1/admin/server-kinds/{id}", requireAdmin(svc.handleSetServerKind))
 }

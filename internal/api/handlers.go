@@ -4254,6 +4254,9 @@ func handleServerUpgrade(w http.ResponseWriter, r *http.Request, cfg config.Conf
 type serverUpgradeLicenseRequestBody struct {
 	LicenseType   string `json:"licenseType"`
 	BillingPeriod string `json:"billingPeriod"`
+	// Reason is required: this change bills nobody, so the edge keeps a note of
+	// why its tier differs from what was ordered (see store.ServerLicenseNote).
+	Reason string `json:"reason"`
 }
 
 func handleServerUpgradeLicense(w http.ResponseWriter, r *http.Request, cfg config.Config, servers store.ServerStore, serverID int64) {
@@ -4274,6 +4277,11 @@ func handleServerUpgradeLicense(w http.ResponseWriter, r *http.Request, cfg conf
 		writeError(w, http.StatusBadRequest, "licenseType is required")
 		return
 	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" {
+		writeError(w, http.StatusBadRequest, "reason is required: say why this edge changes tier without an order")
+		return
+	}
 	outView, err := performServerLicenseReissue(r.Context(), cfg, servers, serverID, licenseType, deployBillingPeriod(body.BillingPeriod), nil)
 	if err != nil {
 		var he *httpAPIErr
@@ -4284,7 +4292,32 @@ func handleServerUpgradeLicense(w http.ResponseWriter, r *http.Request, cfg conf
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
+	setBy := ""
+	if principal, ok := AuthPrincipalFromContext(r.Context()); ok {
+		setBy = firstNonEmpty(principal.Name, principal.Email)
+	}
+	if err := servers.SetLicenseNote(r.Context(), store.ServerLicenseNote{
+		ServerID: serverID,
+		Tier:     outView.License,
+		Reason:   reason,
+		SetBy:    setBy,
+	}); err != nil {
+		log.Printf("[api] POST /servers/%d/upgrade-license: license note not saved: %v", serverID, err)
+	}
 	writeJSON(w, http.StatusOK, outView)
+}
+
+// handleServerLicenseNotes lists edges whose tier an admin set by hand.
+func handleServerLicenseNotes(servers store.ServerStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		notes, err := servers.ListLicenseNotes(r.Context())
+		if err != nil {
+			log.Printf("[api] GET /admin/server-license-notes: %v", err)
+			writeError(w, http.StatusInternalServerError, "failed to load license notes")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": notes})
+	}
 }
 
 // performServerLicenseReissue regenerates the edge license through deploy_license
@@ -4348,6 +4381,12 @@ func performServerLicenseReissue(ctx context.Context, cfg config.Config, servers
 		// The new bundle carries a new signing key: re-sign the edge's site licenses.
 		for _, warning := range resendSiteLicensesOnEdge(ctx, outView) {
 			log.Printf("[api] license reissue server=%d: site license resend: %s", serverID, warning)
+		}
+	}
+	if expireAt != nil {
+		// An order set this license, so any by-hand tier note no longer applies.
+		if err := servers.ClearLicenseNote(ctx, serverID); err != nil {
+			log.Printf("[api] license reissue server=%d: license note not cleared: %v", serverID, err)
 		}
 	}
 	log.Printf("[api] license reissue server=%d: success license=%q version=%q service_status=%q", serverID, outView.License, outView.Version, outView.ServiceStatus)
