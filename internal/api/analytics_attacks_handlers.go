@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -83,7 +84,10 @@ func analyticsAttacksHandler(securityEvents store.SecurityEventStore, sites stor
 		scope = stripSiteScope(scope)
 
 		// Fetch one extra row to detect hasMore without a separate COUNT.
-		page, err := securityEvents.ListPeriodsPage(r.Context(), offset, limit+1, scope, windowStart, windowEnd, layer)
+		key := attacksPageKey(scope, offset, limit+1, windowStart, windowEnd, layer)
+		page, err := panelAttacksPages.get(r.Context(), key, func(ctx context.Context) ([]store.SecurityEventPeriod, error) {
+			return securityEvents.ListPeriodsPage(ctx, offset, limit+1, scope, windowStart, windowEnd, layer)
+		})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load attacks")
 			return
