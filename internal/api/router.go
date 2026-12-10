@@ -66,6 +66,8 @@ func NewRouter(
 	dbConn *sql.DB,
 ) http.Handler {
 	mux := http.NewServeMux()
+	servers = withEdgeSeen(servers)
+	startEdgeHealth(ctx, dbConn, notifications)
 
 	agentClient := NewAgentClient(cfg)
 	configureL7Edge(cfg)

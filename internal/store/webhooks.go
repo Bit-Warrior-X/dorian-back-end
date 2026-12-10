@@ -23,10 +23,11 @@ const (
 	WebhookEventAttack  = "attack"
 	WebhookEventLicense = "license"
 	WebhookEventOrder   = "order"
+	WebhookEventEdge    = "edge"
 )
 
 // WebhookEventCategories lists every category, in display order.
-var WebhookEventCategories = []string{WebhookEventAttack, WebhookEventLicense, WebhookEventOrder}
+var WebhookEventCategories = []string{WebhookEventAttack, WebhookEventEdge, WebhookEventLicense, WebhookEventOrder}
 
 // MaxWebhooksPerUser caps how many webhooks one account can keep.
 const MaxWebhooksPerUser = 10
