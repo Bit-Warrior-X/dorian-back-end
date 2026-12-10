@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -37,6 +38,8 @@ func main() {
 			applog.Warnf("api", "shutdown_warning", map[string]any{"step": "database_close", "error": closeErr.Error()})
 		}
 	}()
+
+	go db.WatchPool(ctx, connection, time.Minute, log.Printf)
 
 	redisClient, err := db.OpenRedis(cfg)
 	if err != nil {

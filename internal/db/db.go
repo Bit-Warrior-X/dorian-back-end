@@ -50,3 +50,26 @@ func Open(cfg config.Config) (*sql.DB, error) {
 
 	return db, nil
 }
+
+// WatchPool logs connection-pool pressure once per interval, and only when
+// requests had to wait for a free connection in that interval. A handler whose
+// SQL is fast but whose response is slow is usually waiting here.
+func WatchPool(ctx context.Context, db *sql.DB, every time.Duration, logf func(string, ...any)) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	prev := db.Stats()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		cur := db.Stats()
+		if waits := cur.WaitCount - prev.WaitCount; waits > 0 {
+			logf("[db] pool: %d waits for a connection in %s (waited %s in total); open=%d in_use=%d idle=%d max=%d",
+				waits, every, (cur.WaitDuration - prev.WaitDuration).Round(time.Millisecond),
+				cur.OpenConnections, cur.InUse, cur.Idle, cur.MaxOpenConnections)
+		}
+		prev = cur
+	}
+}
