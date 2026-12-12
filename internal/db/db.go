@@ -14,21 +14,15 @@ import (
 func Open(cfg config.Config) (*sql.DB, error) {
 	dsn := cfg.DSN
 	if dsn == "" {
-		dsn = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&clientFoundRows=true",
+		dsn = fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true",
 			cfg.DBUser,
 			cfg.DBPassword,
 			cfg.DBHost,
 			cfg.DBPort,
 			cfg.DBName,
 		)
-	} else if !strings.Contains(dsn, "clientFoundRows=") {
-		// Keep no-op UPDATE RowsAffected accurate for WAF/Protect quick tuning.
-		if strings.Contains(dsn, "?") {
-			dsn += "&clientFoundRows=true"
-		} else {
-			dsn += "?clientFoundRows=true"
-		}
 	}
+	dsn = withDSNDefaults(dsn)
 
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -72,4 +66,31 @@ func WatchPool(ctx context.Context, db *sql.DB, every time.Duration, logf func(s
 		}
 		prev = cur
 	}
+}
+
+// withDSNDefaults adds driver options the panel relies on, unless the DSN
+// already sets them.
+//
+//   - clientFoundRows: keeps no-op UPDATE RowsAffected accurate for WAF/Protect
+//     quick tuning.
+//   - timeTruncate=1s: handlers pass time.Now()-based bounds with microseconds.
+//     MariaDB 10.11 compares such a parameter against a plain DATETIME column
+//     far more slowly than a whole-second one, even though EXPLAIN shows the
+//     same range plan: the 1h status-codes series took ~740 ms with microsecond
+//     bounds and ~1 ms with whole seconds. Every stats table uses whole-second
+//     (mostly whole-minute) buckets, so truncating loses nothing there; the
+//     only sub-second columns (api_tokens, DATETIME(6)) shift by under a second.
+func withDSNDefaults(dsn string) string {
+	for _, opt := range []string{"clientFoundRows=true", "timeTruncate=1s"} {
+		key := opt[:strings.IndexByte(opt, '=')+1]
+		if strings.Contains(dsn, key) {
+			continue
+		}
+		if strings.Contains(dsn, "?") {
+			dsn += "&" + opt
+		} else {
+			dsn += "?" + opt
+		}
+	}
+	return dsn
 }
